@@ -11,6 +11,7 @@ import open_clip
 import open_clip.clap_model
 from open_clip.audio import CLIPAudioCfg
 from open_clip.clap_model import CLAP
+from open_clip.loss import ClipLoss, SigLipLoss
 from open_clip.model import CLIPTextCfg
 from open_clip.task import CLAPTask
 
@@ -122,7 +123,8 @@ def test_clap_task_accum_loss_maps_audio_features_to_clip_loss():
     assert "logit_scale" in report
 
 
-def test_create_task_dispatches_clap(monkeypatch):
+@pytest.mark.parametrize("siglip", [False, True])
+def test_create_task_dispatches_clap(monkeypatch, siglip):
     _patch_audio_tower(monkeypatch)
     model = CLAP(
         embed_dim=4,
@@ -135,12 +137,14 @@ def test_create_task_dispatches_clap(monkeypatch):
         world_size=1,
         distill=False,
         model="CLAP-test",
-        siglip=False,
+        siglip=siglip,
         local_loss=False,
         gather_with_grad=False,
+        loss_dist_impl=None,
     )
     task = open_clip.create_task(args, model)
     assert isinstance(task, CLAPTask)
+    assert isinstance(task.loss, SigLipLoss if siglip else ClipLoss)
     # The DDP unused-param search is requested only for feature-fusion towers (their fusion modules run
     # conditionally per batch); the stub tower's cfg declares enable_fusion=True. Static towers return {}.
     assert task.ddp_extra_kwargs() == {"find_unused_parameters": True}
