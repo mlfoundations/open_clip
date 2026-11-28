@@ -24,12 +24,12 @@ TINY_KW = dict(
 )
 
 
-def _tiny_coca(attentional_pool=True, seed=0, **text_over):
+def _tiny_coca(attentional_pool=True, seed=0, cast_dtype=None, **text_over):
     kw = {k: dict(v) if isinstance(v, dict) else v for k, v in TINY_KW.items()}
     kw['vision_cfg']['attentional_pool'] = attentional_pool
     kw['text_cfg'].update(text_over)
     torch.manual_seed(seed)
-    return CoCa(**kw)
+    return CoCa(**kw, cast_dtype=cast_dtype)
 
 
 @pytest.mark.parametrize('mode', ['parallel', 'cascade'])
@@ -82,6 +82,33 @@ def test_vision_forward_intermediates_normalize(mode):
             image, normalize_intermediates=True, intermediates_only=True)['image_intermediates']
     assert plain[0].shape == normed[0].shape == (2, 96, 2, 2)
     assert torch.allclose(plain[0], normed[0]) == (mode is True)
+
+
+@pytest.mark.parametrize('mode', [True, 'parallel', 'cascade'])
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16], ids=['bf16', 'fp16'])
+def test_coca_low_precision(mode, dtype):
+    """precision='bf16'/'fp16' path (cast_dtype + convert_weights_to_lp) keeps the pooler queries and the text
+    cls_emb fp32; they must be cast at use (regression: both towers raised a matmul dtype mismatch)."""
+    from open_clip.model import convert_weights_to_lp
+
+    image = torch.randn(2, 3, 64, 64)
+    text = torch.randint(1, 60, (2, 16))
+    ref = _tiny_coca(attentional_pool=mode).eval()
+    model = _tiny_coca(attentional_pool=mode, cast_dtype=dtype).eval()
+    model.load_state_dict(ref.state_dict())
+    convert_weights_to_lp(model, dtype=dtype)
+    assert model.visual.attn_pool.query.dtype == torch.float32
+    assert model.text.cls_emb.dtype == torch.float32
+    with torch.no_grad():
+        image_features = model.encode_image(image.to(dtype))
+        text_features = model.encode_text(text)
+        out = model(image.to(dtype), text)
+        ref_image_features = ref.encode_image(image)
+        ref_text_features = ref.encode_text(text)
+    assert image_features.dtype == text_features.dtype == dtype
+    assert torch.isfinite(out['logits'].float()).all()
+    torch.testing.assert_close(image_features.float(), ref_image_features, atol=0.05, rtol=0)
+    torch.testing.assert_close(text_features.float(), ref_text_features, atol=0.05, rtol=0)
 
 
 def test_vision_lock_includes_attentional_poolers():

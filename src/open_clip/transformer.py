@@ -288,7 +288,8 @@ class AttentionalPooler(nn.Module):
         trailing positions are padding, not content."""
         N = x.shape[0]
         x = self.ln_k(x)
-        q = self.ln_q(self.query)
+        # The learned queries stay fp32 under static low-precision conversion; cast at use.
+        q = self.ln_q(self.query).to(x.dtype)
         # [B, 1, 1, L] bool key mask, broadcast over heads/queries (incl. all-invalid-row guard)
         attn_mask = context_attn_mask_from_valid(key_valid)
         out = self.attn(q.unsqueeze(0).expand(N, -1, -1), k_x=x, v_x=x, attn_mask=attn_mask)
@@ -1960,7 +1961,7 @@ class TextTransformer(nn.Module):
 
         # Optional class token (always appended ala CoCa)
         if self.cls_emb is not None:
-            x = torch.cat([x, _expand_token(self.cls_emb, x.size(0))], 1)
+            x = torch.cat([x, _expand_token(self.cls_emb, x.size(0)).to(x.dtype)], 1)
             seq_len += 1
 
         attn_mask = self.attn_mask  # Base causal mask (if any)
