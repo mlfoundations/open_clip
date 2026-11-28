@@ -1,11 +1,11 @@
 from collections import OrderedDict
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .utils import freeze_batch_norm_2d, feature_take_indices
+from .utils import freeze_batch_norm_2d, feature_take_indices, to_2tuple
 
 
 class Bottleneck(nn.Module):
@@ -57,9 +57,17 @@ class Bottleneck(nn.Module):
 
 
 class AttentionPool2d(nn.Module):
-    def __init__(self, spacial_dim: int, embed_dim: int, num_heads: int, output_dim: int = None):
+    def __init__(
+            self,
+            spatial_dim: Union[int, Tuple[int, int]],
+            embed_dim: int,
+            num_heads: int,
+            output_dim: int = None,
+    ):
         super().__init__()
-        self.positional_embedding = nn.Parameter(torch.randn(spacial_dim ** 2 + 1, embed_dim) / embed_dim ** 0.5)
+        spatial_h, spatial_w = to_2tuple(spatial_dim)
+        self.positional_embedding = nn.Parameter(
+            torch.randn(spatial_h * spatial_w + 1, embed_dim) / embed_dim ** 0.5)
         self.k_proj = nn.Linear(embed_dim, embed_dim)
         self.q_proj = nn.Linear(embed_dim, embed_dim)
         self.v_proj = nn.Linear(embed_dim, embed_dim)
@@ -97,12 +105,12 @@ class ModifiedResNet(nn.Module):
             layers: List[int],
             output_dim: int,
             heads: int,
-            image_size: int = 224,
+            image_size: Union[int, Tuple[int, int]] = 224,
             width: int = 64,
     ):
         super().__init__()
         self.output_dim = output_dim
-        self.image_size = image_size
+        image_h, image_w = self.image_size = to_2tuple(image_size)
 
         # the 3-layer stem
         self.conv1 = nn.Conv2d(3, width // 2, kernel_size=3, stride=2, padding=1, bias=False)
@@ -124,7 +132,8 @@ class ModifiedResNet(nn.Module):
         self.layer4 = self._make_layer(width * 8, layers[3], stride=2)
 
         embed_dim = width * 32  # the ResNet feature dimension
-        self.attnpool = AttentionPool2d(image_size // 32, embed_dim, heads, output_dim)
+        self.grid_size = (image_h // 32, image_w // 32)
+        self.attnpool = AttentionPool2d(self.grid_size, embed_dim, heads, output_dim)
 
         self.init_parameters()
 

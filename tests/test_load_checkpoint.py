@@ -100,17 +100,19 @@ def _tiny_resnet_clip(image_size):
     )
 
 
-def test_load_checkpoint_resizes_modified_resnet_attnpool(tmp_path):
+@pytest.mark.parametrize('target_size', [288, (224, 288)])
+def test_load_checkpoint_resizes_modified_resnet_attnpool(tmp_path, target_size):
     torch.manual_seed(0)
     sd = _tiny_resnet_clip(224).state_dict()
     old_pos_embed = sd['visual.attnpool.positional_embedding']
     ckpt = tmp_path / 'rn_224.pt'
     torch.save(sd, ckpt)
 
-    model = _tiny_resnet_clip(288)
+    model = _tiny_resnet_clip(target_size)
+    h, w = model.visual.image_size
     incompatible = load_checkpoint(model, str(ckpt), strict=True)
     assert incompatible.missing_keys == [] and incompatible.unexpected_keys == []
     pos_embed = model.visual.attnpool.positional_embedding.detach()
-    assert pos_embed.shape == (9 * 9 + 1, old_pos_embed.shape[1])
+    assert pos_embed.shape == ((h // 32) * (w // 32) + 1, old_pos_embed.shape[1])
     assert torch.equal(pos_embed[0], old_pos_embed[0])
-    assert model.encode_image(torch.randn(1, 3, 288, 288)).shape == (1, 16)
+    assert model.encode_image(torch.randn(1, 3, h, w)).shape == (1, 16)
