@@ -258,6 +258,7 @@ def load_checkpoint(
         strict: bool = True,
         weights_only: bool = True,
         device='cpu',
+        pos_embed_image_size: Optional[Union[int, Tuple[int, int]]] = None,
 ):
     if Path(checkpoint_path).suffix in ('.npz', '.npy'):
         # Separate path loading numpy big_vision (SigLIP) weights
@@ -290,7 +291,7 @@ def load_checkpoint(
     if position_id_key in state_dict and position_id_key not in model.state_dict():
         del state_dict[position_id_key]
 
-    resize_pos_embed(state_dict, model)
+    resize_pos_embed(state_dict, model, pos_embed_image_size=pos_embed_image_size)
     resize_text_pos_embed(state_dict, model)
 
     # Finally, load the massaged state_dict into model
@@ -514,6 +515,7 @@ def create_model(
     text_cfg = model_cfg.get('text_cfg') or model_cfg.get('multimodal_cfg') or {}
     is_audio_model = 'audio_cfg' in model_cfg
     vision_cfg = model_cfg.get('vision_cfg', {})
+    ckpt_image_size = None
     if force_quick_gelu:
         model_cfg["quick_gelu"] = True
     if is_audio_model:
@@ -527,6 +529,7 @@ def create_model(
         if force_naflex_patch_interp:
             raise ValueError("force_naflex_patch_interp is only valid for image models.")
     else:
+        ckpt_image_size = vision_cfg.get('image_size')
         if force_patch_dropout is not None:
             vision_cfg["patch_dropout"] = force_patch_dropout
         if force_image_size is not None:
@@ -655,7 +658,8 @@ def create_model(
                 checkpoint_path,
                 strict=True,
                 weights_only=weights_only,
-                device='cpu' # Load to CPU first
+                device='cpu',  # Load to CPU first
+                pos_embed_image_size=ckpt_image_size,
             )
         pretrained_loaded = True
 

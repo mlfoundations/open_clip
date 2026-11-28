@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import torch
 
@@ -6,10 +8,10 @@ from open_clip import CLIP, load_checkpoint
 from open_clip.factory import load_state_dict
 
 
-def _tiny_clip(init_logit_bias=None):
+def _tiny_clip(init_logit_bias=None, image_size=32):
     return CLIP(
         embed_dim=16,
-        vision_cfg=dict(image_size=32, patch_size=8, width=32, layers=1, head_width=16),
+        vision_cfg=dict(image_size=image_size, patch_size=8, width=32, layers=1, head_width=16),
         text_cfg=dict(context_length=8, vocab_size=64, width=32, heads=2, layers=1),
         init_logit_bias=init_logit_bias,
     )
@@ -116,3 +118,75 @@ def test_load_checkpoint_resizes_modified_resnet_attnpool(tmp_path, target_size)
     assert pos_embed.shape == ((h // 32) * (w // 32) + 1, old_pos_embed.shape[1])
     assert torch.equal(pos_embed[0], old_pos_embed[0])
     assert model.encode_image(torch.randn(1, 3, h, w)).shape == (1, 16)
+
+
+@pytest.mark.parametrize('arch,src_size,dst_size,swap_size', [
+    ('vit', (32, 48), 48, (48, 32)),
+    ('resnet', (224, 288), 288, (288, 224)),
+])
+def test_load_checkpoint_resizes_nonsquare_origin(tmp_path, arch, src_size, dst_size, swap_size):
+    torch.manual_seed(0)
+    make = (lambda sz: _tiny_clip(image_size=sz)) if arch == 'vit' else _tiny_resnet_clip
+    pos_key = 'visual.positional_embedding' if arch == 'vit' else 'visual.attnpool.positional_embedding'
+    get_pos = (lambda m: m.visual.positional_embedding) if arch == 'vit' else (lambda m: m.visual.attnpool.positional_embedding)
+
+    sd = make(src_size).state_dict()
+    old_pos = sd[pos_key].clone()
+    ckpt = tmp_path / f'{arch}_nonsquare.pt'
+    torch.save(sd, ckpt)
+
+    # Non-square -> square with explicit origin size hint
+    model = make(dst_size)
+    load_checkpoint(model, str(ckpt), strict=True, pos_embed_image_size=src_size)
+    gh, gw = model.visual.grid_size
+    assert get_pos(model).shape == (gh * gw + 1, old_pos.shape[1])
+    assert torch.equal(get_pos(model).detach()[0], old_pos[0])
+    h, w = model.visual.image_size
+    assert model.encode_image(torch.randn(1, 3, h, w)).shape == (1, 16)
+
+    # Same-token-count aspect swap (H, W) -> (W, H) still resamples instead of early-returning
+    swapped = make(swap_size)
+    load_checkpoint(swapped, str(ckpt), strict=True, pos_embed_image_size=src_size)
+    assert torch.equal(get_pos(swapped).detach()[0], old_pos[0])
+    assert not torch.equal(get_pos(swapped).detach()[1:], old_pos[1:])
+
+    # Direct reload into same non-square model works without hint
+    same = make(src_size)
+    load_checkpoint(same, str(ckpt), strict=True)
+    assert torch.equal(get_pos(same).detach(), old_pos)
+
+    # Non-square -> different size without hint raises clearly
+    with pytest.raises(ValueError, match='pos_embed_image_size'):
+        load_checkpoint(make(dst_size), str(ckpt), strict=True)
+
+
+@pytest.mark.parametrize('arch,vision_cfg,force_size', [
+    ('vit', dict(image_size=[32, 48], patch_size=8, width=32, layers=1, head_width=16), 48),
+    ('resnet', dict(layers=[1, 1, 1, 1], width=8, image_size=[224, 288]), 288),
+])
+def test_create_model_threads_nonsquare_config_image_size(tmp_path, arch, vision_cfg, force_size):
+    model_cfg = {
+        'embed_dim': 16,
+        'vision_cfg': vision_cfg,
+        'text_cfg': dict(context_length=8, vocab_size=64, width=32, heads=2, layers=1),
+    }
+    src = CLIP(**model_cfg)
+    model_dir = tmp_path / arch
+    model_dir.mkdir()
+    (model_dir / 'open_clip_config.json').write_text(json.dumps({'model_cfg': model_cfg}))
+    torch.save(src.state_dict(), model_dir / 'open_clip_pytorch_model.bin')
+
+    reloaded = open_clip.create_model(f'local-dir:{model_dir}', force_image_size=force_size)
+    assert reloaded.visual.image_size == (force_size, force_size)
+    assert reloaded.encode_image(torch.randn(1, 3, force_size, force_size)).shape == (1, 16)
+
+
+def test_load_checkpoint_ignores_stale_pos_embed_image_size_hint(tmp_path):
+    """If a checkpoint's token count disagrees with pos_embed_image_size, fall back to square inference."""
+    sd = _tiny_clip(image_size=48).state_dict()
+    ckpt = tmp_path / 'vit_48.pt'
+    torch.save(sd, ckpt)
+
+    model = _tiny_clip(image_size=64)
+    load_checkpoint(model, str(ckpt), strict=True, pos_embed_image_size=32)
+    assert model.visual.positional_embedding.shape == (8 * 8 + 1, 32)
