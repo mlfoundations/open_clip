@@ -822,18 +822,20 @@ def convert_to_custom_text_state_dict(state_dict: dict):
 
 def resize_pos_embed(state_dict, model, interpolation: str = 'bicubic', antialias: bool = True):
     # Rescale the grid of position embeddings when loading from state_dict
-    pos_embed_key = 'visual.positional_embedding'
-    old_pos_embed = state_dict.get(pos_embed_key, None)
     visual = getattr(model, 'visual', None)
-    if old_pos_embed is not None and hasattr(visual, 'grid_size'):
-        grid_size = to_2tuple(visual.grid_size)
-    elif getattr(visual, 'attnpool', None) is not None and 'visual.attnpool.positional_embedding' in state_dict:
-        # ModifiedResNet attention pools over the stride 32 feature map
+    if not hasattr(visual, 'grid_size'):
+        return
+    if state_dict.get('visual.positional_embedding') is not None and hasattr(visual, 'positional_embedding'):
+        pos_embed_key = 'visual.positional_embedding'
+    elif (
+            state_dict.get('visual.attnpool.positional_embedding') is not None
+            and hasattr(getattr(visual, 'attnpool', None), 'positional_embedding')
+    ):
         pos_embed_key = 'visual.attnpool.positional_embedding'
-        old_pos_embed = state_dict[pos_embed_key]
-        grid_size = to_2tuple(visual.image_size // 32)
     else:
         return
+    old_pos_embed = state_dict[pos_embed_key]
+    grid_size = to_2tuple(visual.grid_size)
     extra_tokens = 1  # FIXME detect different token configs (ie no class token, or more)
     new_seq_len = grid_size[0] * grid_size[1] + extra_tokens
     if new_seq_len == old_pos_embed.shape[0]:
@@ -846,7 +848,8 @@ def resize_pos_embed(state_dict, model, interpolation: str = 'bicubic', antialia
     old_grid_size = to_2tuple(int(math.sqrt(len(pos_emb_img))))
 
     _logger.info('Resizing position embedding grid-size from %s to %s', old_grid_size, grid_size)
-    pos_emb_img = pos_emb_img.reshape(1, old_grid_size[0], old_grid_size[1], -1).permute(0, 3, 1, 2)
+    orig_dtype = pos_emb_img.dtype
+    pos_emb_img = pos_emb_img.float().reshape(1, old_grid_size[0], old_grid_size[1], -1).permute(0, 3, 1, 2)
     pos_emb_img = F.interpolate(
         pos_emb_img,
         size=grid_size,
@@ -854,7 +857,7 @@ def resize_pos_embed(state_dict, model, interpolation: str = 'bicubic', antialia
         antialias=antialias,
         align_corners=False,
     )
-    pos_emb_img = pos_emb_img.permute(0, 2, 3, 1).reshape(1, grid_size[0] * grid_size[1], -1)[0]
+    pos_emb_img = pos_emb_img.permute(0, 2, 3, 1).reshape(1, grid_size[0] * grid_size[1], -1)[0].to(orig_dtype)
     if pos_emb_tok is not None:
         new_pos_embed = torch.cat([pos_emb_tok, pos_emb_img], dim=0)
     else:
