@@ -96,6 +96,31 @@ def test_hf_text_encoder_set_grad_checkpointing_respects_enable():
     assert not model.transformer.is_gradient_checkpointing
 
 
+_TINY_HF_CFGS = {
+    "roberta": dict(
+        vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4,
+        max_position_embeddings=64),
+    "mt5": dict(vocab_size=128, d_model=32, d_ff=64, d_kv=8, num_layers=1, num_heads=4),
+}
+
+
+@pytest.mark.parametrize("model_type", list(_TINY_HF_CFGS))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_hf_text_encoder_convert_weights_to_lp(model_type, dtype):
+    """--precision fp16/bf16 goes through convert_weights_to_lp; HF embeddings / norms must be cast with the
+    nn.Linear weights or the first projection sees fp32 activations against low-precision weights."""
+    from open_clip.model import convert_weights_to_lp
+    cfg = AutoConfig.for_model(model_type, **_TINY_HF_CFGS[model_type])
+    model = HFTextEncoder(model_type, 16, config=cfg, pooler_type="mean_pooler", proj_type="linear").eval()
+    convert_weights_to_lp(model, dtype=dtype)
+    with torch.no_grad():
+        out = model(torch.tensor([[5, 8, 9, 2], [5, 9, 2, 1]], dtype=torch.long))
+    assert out.shape == (2, 16)
+    assert out.dtype == dtype
+    assert torch.isfinite(out.float()).all()
+    assert all(p.dtype == dtype for p in model.parameters())
+
+
 # test HFTextEncoder
 @pytest.mark.parametrize("model_id", ["arampacha/roberta-tiny", "roberta-base", "xlm-roberta-base", "google/mt5-base"])
 def test_pretrained_text_encoder(model_id):

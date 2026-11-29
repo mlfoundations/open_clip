@@ -790,6 +790,11 @@ def convert_weights_to_lp(model: nn.Module, dtype=torch.float16):
             if attr is not None:
                 attr.data = attr.data.to(dtype)
 
+        if isinstance(l, HFTextEncoder):
+            # HF towers use their own embedding / LayerNorm modules that the casts above miss, leaving fp32
+            # activations to hit the converted nn.Linear weights; cast the whole HF transformer instead
+            l.transformer.to(dtype)
+
         # MaMMUT model-level image->text kv projection (raw nn.Parameter)
         attr = getattr(l, "map_viz2txt_kv", None)
         if attr is not None:
