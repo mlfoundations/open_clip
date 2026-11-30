@@ -550,7 +550,7 @@ python -m open_clip_train.main \
 Audio zero-shot evaluation uses Hugging Face audio classification datasets. Install the optional audio dependencies before running these examples (use `datasets[audio]` for local audio folders, which `datasets` encodes with TorchCodec).
 
 ```bash
-pip install datasets soundfile torchlibrosa
+pip install datasets soundfile
 ```
 
 ESC-50:

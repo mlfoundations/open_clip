@@ -13,7 +13,6 @@ from .transform import AudioAugmentationCfg, audio_transform_v2
 
 _AUDIO_DEPS = {
     "soundfile": "soundfile",
-    "torchlibrosa": "torchlibrosa",
     "whisper": "openai-whisper",
 }
 AUDIO_AVAILABLE = all(importlib.util.find_spec(dep) is not None for dep in _AUDIO_DEPS)

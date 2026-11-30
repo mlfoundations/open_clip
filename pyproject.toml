@@ -59,7 +59,6 @@ training = [
 ]
 audio = [
     'soundfile>=0.12',
-    'torchlibrosa',
     'openai-whisper',
 ]
 test = [

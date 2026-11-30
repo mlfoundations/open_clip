@@ -18,10 +18,17 @@ import torch.utils.checkpoint as checkpoint
 
 import random
 
-from torchlibrosa.stft import Spectrogram, LogmelFilterBank
-from torchlibrosa.augmentation import SpecAugmentation
-
+from .dsp import LogMelFrontend, SpecAugmentation
 from .fusion import iAFF, AFF, DAF
+
+
+def _drop_legacy_htsat_frontend_keys(
+        module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs,
+):
+    # Older OpenCLIP HTSAT checkpoints persisted frozen torchlibrosa STFT/mel params.
+    legacy_prefixes = (f"{prefix}spectrogram_extractor.", f"{prefix}logmel_extractor.")
+    for key in [k for k in state_dict if k.startswith(legacy_prefixes)]:
+        state_dict.pop(key, None)
 
 
 def do_mixup(x, mixup_lambda):
@@ -410,7 +417,7 @@ class WindowAttention(nn.Module):
 
         if mask is not None:
             nW = mask.shape[0]
-            attn = attn.view(B_ // nW, nW, self.num_heads, N, N) + mask.unsqueeze(1).unsqueeze(0)
+            attn = attn.view(B_ // nW, nW, self.num_heads, N, N) + mask.to(attn.dtype).unsqueeze(1).unsqueeze(0)
             attn = attn.view(-1, self.num_heads, N, N)
             attn = self.softmax(attn)
         else:
@@ -800,35 +807,28 @@ class HTSATEncoder(nn.Module):
 
         #  process mel-spec ; used only once
         self.freq_ratio = self.spec_size // self.config.mel_bins
-        window = "hann"
         center = True
         pad_mode = "reflect"
         ref = 1.0
         amin = 1e-10
         top_db = None
         self.interpolate_ratio = 32  # Downsampled ratio
-        # Spectrogram extractor
-        self.spectrogram_extractor = Spectrogram(
+        # Pure-torch STFT + Slaney log-mel frontend (buffers stay fp32 across dtype casts)
+        self.logmel_frontend = LogMelFrontend(
+            sample_rate=config.sample_rate,
             n_fft=config.window_size,
             hop_length=config.hop_size,
             win_length=config.window_size,
-            window=window,
+            n_mels=config.mel_bins,
+            f_min=config.fmin,
+            f_max=config.fmax,
             center=center,
             pad_mode=pad_mode,
-            freeze_parameters=True,
-        )
-        # Logmel feature extractor
-        self.logmel_extractor = LogmelFilterBank(
-            sr=config.sample_rate,
-            n_fft=config.window_size,
-            n_mels=config.mel_bins,
-            fmin=config.fmin,
-            fmax=config.fmax,
             ref=ref,
             amin=amin,
             top_db=top_db,
-            freeze_parameters=True,
         )
+        self.register_load_state_dict_pre_hook(_drop_legacy_htsat_frontend_keys)
         # Spec augmenter
         self.spec_augmenter = SpecAugmentation(
             time_drop_width=64,
@@ -935,8 +935,9 @@ class HTSATEncoder(nn.Module):
         return {"relative_position_bias_table"}
 
     def forward_features(self, x, longer_idx=None):
-        # A deprecated optimization for using a hierarchical output from different blocks
+        x = x.to(self.patch_embed.proj.weight.dtype)
 
+        # A deprecated optimization for using a hierarchical output from different blocks
         frames_num = x.shape[2]
         x = self.patch_embed(x, longer_idx=longer_idx)
         if self.ape:
@@ -1036,7 +1037,7 @@ class HTSATEncoder(nn.Module):
             if self.training:
                 x["longer"][torch.randint(0, x["longer"].shape[0], (1,))] = True
             else:
-                x = x["mel_fusion"].to(device=device, non_blocking=True)
+                x = x["mel_fusion"].to(device=device, dtype=self.bn0.weight.dtype, non_blocking=True)
                 x = x.transpose(1, 3)
                 x = self.bn0(x)
                 x = x.transpose(1, 3)
@@ -1046,10 +1047,8 @@ class HTSATEncoder(nn.Module):
 
         if not self.enable_fusion:
             x = x["waveform"].to(device=device, non_blocking=True)
-            # Keep the raw-waveform frontend in fp32 under AMP; fp16 log-mel extraction is numerically fragile.
-            with torch.amp.autocast(device_type=x.device.type, enabled=False):
-                x = self.spectrogram_extractor(x.float())  # (batch_size, 1, time_steps, freq_bins)
-                x = self.logmel_extractor(x)  # (batch_size, 1, time_steps, mel_bins)
+            x = self.logmel_frontend(x)  # (batch_size, 1, time_steps, mel_bins), fp32
+            x = x.to(self.bn0.weight.dtype)
             x = x.transpose(1, 3)
             x = self.bn0(x)
             x = x.transpose(1, 3)
@@ -1063,7 +1062,7 @@ class HTSATEncoder(nn.Module):
             output_dict = self.forward_features(x)
         else:
             longer_list = x["longer"].to(device=device, non_blocking=True)
-            x = x["mel_fusion"].to(device=device, non_blocking=True)
+            x = x["mel_fusion"].to(device=device, dtype=self.bn0.weight.dtype, non_blocking=True)
             x = x.transpose(1, 3)
             x = self.bn0(x)
             x = x.transpose(1, 3)
@@ -1072,11 +1071,12 @@ class HTSATEncoder(nn.Module):
                 new_x = x[:, 0:1, :, :].clone().contiguous()
                 if len(longer_list_idx) > 0:
                     # local processing
+                    fusion_dtype = self.mel_conv1d[0].weight.dtype
                     fusion_x_local = x[longer_list_idx, 1:, :, :].clone().contiguous()
                     FB, FC, FT, FF = fusion_x_local.size()
                     fusion_x_local = fusion_x_local.view(FB * FC, FT, FF)
                     fusion_x_local = torch.permute(fusion_x_local, (0, 2, 1)).contiguous()
-                    fusion_x_local = self.mel_conv1d(fusion_x_local)
+                    fusion_x_local = self.mel_conv1d(fusion_x_local.to(fusion_dtype))
                     fusion_x_local = fusion_x_local.view(FB, FC, FF, fusion_x_local.size(-1))
                     fusion_x_local = torch.permute(fusion_x_local, (0, 2, 1, 3)).contiguous().flatten(2)
                     if fusion_x_local.size(-1) < FT:
@@ -1095,7 +1095,9 @@ class HTSATEncoder(nn.Module):
                         fusion_x_local = fusion_x_local[:, :, :FT]
                     # 1D fusion
                     new_x = new_x.squeeze(1).permute((0, 2, 1)).contiguous()
-                    new_x[longer_list_idx] = self.fusion_model(new_x[longer_list_idx], fusion_x_local).to(new_x.dtype)
+                    new_x[longer_list_idx] = self.fusion_model(
+                        new_x[longer_list_idx].to(fusion_dtype), fusion_x_local
+                    ).to(new_x.dtype)
                     x = new_x.permute((0, 2, 1)).contiguous()[:, None, :, :]
                 else:
                     x = new_x
