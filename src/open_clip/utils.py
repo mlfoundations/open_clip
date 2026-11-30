@@ -6,7 +6,9 @@ import torch
 from torch import nn as nn
 from torch import _assert
 from torch.nn import functional as F
-from torchvision.ops.misc import FrozenBatchNorm2d
+from torchvision.ops.misc import FrozenBatchNorm2d as FrozenBatchNorm2d
+
+from .layers import FrozenBatchNorm2dFp32
 
 
 def move_to_device(value, device, input_dtype=None):
@@ -18,6 +20,25 @@ def move_to_device(value, device, input_dtype=None):
     if isinstance(value, dict):
         return {key: move_to_device(val, device, input_dtype) for key, val in value.items()}
     return value
+
+
+def squeeze_scalar(t):
+    """Squeeze a 1-element tensor to 0-dim so it does not take part in dtype promotion; others pass through."""
+    if isinstance(t, torch.Tensor) and t.ndim > 0 and t.numel() == 1:
+        return t.squeeze()
+    return t
+
+
+def scaled_matmul(a: torch.Tensor, b: torch.Tensor, scale) -> torch.Tensor:
+    """Compute ``scale * (a @ b.T)``.
+
+    A scalar / 1-element scale is applied 0-dim on the feature side, so an fp32 ``logit_scale`` does not promote
+    fp16/bf16 logits to fp32. Other scale shapes broadcast over the similarity matrix.
+    """
+    scale = squeeze_scalar(scale)
+    if not isinstance(scale, torch.Tensor) or scale.ndim == 0:
+        return (scale * a) @ b.T
+    return scale * (a @ b.T)
 
 
 def cat_padded_sequences(tensors: List[torch.Tensor], padding_value: float = 0) -> torch.Tensor:
@@ -36,9 +57,10 @@ def cat_padded_sequences(tensors: List[torch.Tensor], padding_value: float = 0) 
 
 def freeze_batch_norm_2d(module, module_match={}, name=''):
     """
-    Converts all `BatchNorm2d` and `SyncBatchNorm` layers of provided module into `FrozenBatchNorm2d`. If `module` is
-    itself an instance of either `BatchNorm2d` or `SyncBatchNorm`, it is converted into `FrozenBatchNorm2d` and
-    returned. Otherwise, the module is walked recursively and submodules are converted in place.
+    Converts all `BatchNorm2d` and `SyncBatchNorm` layers of provided module into `FrozenBatchNorm2dFp32`. If `module`
+    is itself an instance of either `BatchNorm2d` or `SyncBatchNorm`, it is converted into `FrozenBatchNorm2dFp32` and
+    returned. Otherwise, the module is walked recursively and submodules are converted in place. timm `BatchNormAct2d`
+    layers (BatchNorm2d subclasses with `drop` / `act` submodules) keep their drop and activation.
 
     Args:
         module (torch.nn.Module): Any PyTorch module.
@@ -55,7 +77,7 @@ def freeze_batch_norm_2d(module, module_match={}, name=''):
     if module_match:
         is_match = name in module_match
     if is_match and isinstance(module, (nn.modules.batchnorm.BatchNorm2d, nn.modules.batchnorm.SyncBatchNorm)):
-        res = FrozenBatchNorm2d(module.num_features)
+        res = FrozenBatchNorm2dFp32(module.num_features)
         res.num_features = module.num_features
         res.affine = module.affine
         if module.affine:
@@ -64,6 +86,10 @@ def freeze_batch_norm_2d(module, module_match={}, name=''):
         res.running_mean.data = module.running_mean.data
         res.running_var.data = module.running_var.data
         res.eps = module.eps
+        # timm BatchNormAct2d / SyncBatchNormAct bundle drop + activation into the norm layer
+        for attr in ('drop', 'act'):
+            if isinstance(getattr(module, attr, None), nn.Module):
+                setattr(res, attr, getattr(module, attr))
     else:
         for child_name, child in module.named_children():
             full_child_name = '.'.join([name, child_name]) if name else child_name

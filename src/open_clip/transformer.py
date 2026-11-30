@@ -12,7 +12,7 @@ from .utils import to_2tuple, feature_take_indices
 from .pos_embed import get_2d_sincos_pos_embed
 # Foundational layer primitives now live in layers.py; re-exported here so existing
 # `from .transformer import LayerNorm, LayerNormFp32, QuickGELU, ...` imports keep working.
-from .layers import LayerNorm, LayerNormFp32, LayerScale, QuickGELU, RmsNormFp32
+from .layers import LayerNorm, LayerNormFp32, LayerScale, QuickGELU as QuickGELU, RmsNormFp32
 
 
 def _build_causal_mask(length: int) -> torch.Tensor:

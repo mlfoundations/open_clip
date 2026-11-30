@@ -28,7 +28,7 @@ timm-``NaFlexVit``-style linear patch embedding on pre-patchified inputs, and th
 sequence packing -- a batch is a set of padded rows, each row ``[one image's patches ; its caption tokens]``.
 Attention uses torch SDPA with a dense per-sample boolean prefix-LM mask.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch

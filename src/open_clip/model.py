@@ -20,21 +20,18 @@ from .model_traits import CLIP_TRAITS
 from .hf_model import HFTextEncoder
 from .modified_resnet import ModifiedResNet
 from .timm_model import TimmModel
-from .layers import RmsNormFp32
+from .layers import FrozenBatchNorm2dFp32, RmsNormFp32
 from .transformer import (
     LayerNormFp32,
     LayerNorm,
     QuickGELU,
-    Attention,
     VisionTransformer,
     TextTransformer,
     ModernTextTransformer,
-    MultimodalTransformer,
-    MultimodalDecoder,
     text_global_pool,
     lock_text_tower,
 )
-from .utils import to_2tuple
+from .utils import scaled_matmul, squeeze_scalar, to_2tuple
 
 
 @dataclass
@@ -374,20 +371,10 @@ def _build_text_tower(
     return text
 
 
-def _squeeze_scalar(t):
-    if isinstance(t, torch.Tensor) and t.ndim > 0 and t.numel() == 1:
-        return t.squeeze()
-    return t
-
-
 def _compute_logits(image_features, text_features, logit_scale, logit_bias=None):
-    scale = _squeeze_scalar(logit_scale)
-    if not isinstance(scale, torch.Tensor) or scale.ndim == 0:
-        image_logits = (scale * image_features) @ text_features.T
-    else:
-        image_logits = scale * (image_features @ text_features.T)
+    image_logits = scaled_matmul(image_features, text_features, logit_scale)
     if logit_bias is not None:
-        image_logits = image_logits + _squeeze_scalar(logit_bias)
+        image_logits = image_logits + squeeze_scalar(logit_bias)
     return image_logits, image_logits.T
 
 
@@ -775,14 +762,21 @@ class CustomTextCLIP(nn.Module):
             image_features, text_features, self.logit_scale.exp(), self.logit_bias, self.output_dict)
 
 
-_KEEP_FP32_MODULES = (LayerNormFp32, RmsNormFp32, nn.modules.batchnorm._BatchNorm)
+_KEEP_FP32_MODULES = (LayerNormFp32, RmsNormFp32, nn.modules.batchnorm._BatchNorm, FrozenBatchNorm2dFp32)
 
 
-def convert_weights_to_lp(model: nn.Module, dtype=torch.float16):
+def convert_weights_to_lp(
+        model: nn.Module,
+        dtype=torch.float16,
+        *,
+        force_fp32_norms: bool = False,
+):
     """Convert model weights to low-precision (bf16 or fp16) without rounding fp32-kept norms or logit scales.
 
-    Leaves ``LayerNormFp32``, ``RmsNormFp32``, ``BatchNorm`` modules, RoPE ``*inv_freq`` buffers,
+    Leaves ``LayerNormFp32``, ``RmsNormFp32``, ``BatchNorm`` (incl. frozen) modules, RoPE ``*inv_freq`` buffers,
     and top-level scalar ``logit_scale``/``logit_bias`` parameters (and their grads) in fp32.
+    If ``force_fp32_norms`` is True, also upgrades exact ``nn.LayerNorm`` / ``nn.RMSNorm`` instances to
+    their fp32-computing variants before casting. Custom subclasses retain their existing behavior.
     """
     fp32_tensor_ids = set()
     for attr_name in ("logit_scale", "logit_bias"):
@@ -808,6 +802,12 @@ def convert_weights_to_lp(model: nn.Module, dtype=torch.float16):
         if id(module) in visited:
             return
         visited.add(id(module))
+        if force_fp32_norms:
+            # These variants only override forward; preserve module identity, parameters, and hooks.
+            if type(module) is nn.LayerNorm:
+                module.__class__ = LayerNormFp32
+            elif type(module) is nn.RMSNorm:
+                module.__class__ = RmsNormFp32
         if isinstance(module, _KEEP_FP32_MODULES):
             module.float()
             return

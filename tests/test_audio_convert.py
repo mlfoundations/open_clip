@@ -1,6 +1,5 @@
 import torch
 import pytest
-from torch import nn
 
 import open_clip
 from open_clip.audio.convert import convert_hf_clap_state_dict

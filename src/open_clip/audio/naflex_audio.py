@@ -18,7 +18,7 @@ makes the 1-D case fall out of the same builder without a separate code path.
 """
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn

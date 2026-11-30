@@ -6,6 +6,7 @@ front-ends -- can import these without pulling in the heavier transformer/model 
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torchvision.ops.misc import FrozenBatchNorm2d
 
 
 class LayerNormFp32(nn.LayerNorm):
@@ -24,6 +25,22 @@ class RmsNormFp32(nn.RMSNorm):
         orig_type = x.dtype
         x = F.rms_norm(x.to(torch.float32), self.normalized_shape, self.weight, self.eps)
         return x.to(orig_type)
+
+
+class FrozenBatchNorm2dFp32(FrozenBatchNorm2d):
+    """FrozenBatchNorm2d that keeps fp32 stats under fp16/bf16 (casts the output back to the input dtype).
+
+    Optionally carries the ``drop`` / ``act`` of a frozen timm ``BatchNormAct2d``.
+    """
+
+    def __init__(self, num_features: int, eps: float = 1e-5):
+        super().__init__(num_features, eps=eps)
+        self.drop = nn.Identity()
+        self.act = nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = super().forward(x).to(x.dtype)
+        return self.act(self.drop(x))
 
 
 class LayerNorm(nn.LayerNorm):

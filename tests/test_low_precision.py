@@ -1,4 +1,6 @@
 """Tests for static low-precision (bf16/fp16) conversion across model families and options."""
+from copy import deepcopy
+
 import pytest
 import torch
 
@@ -10,6 +12,55 @@ from open_clip.transformer import VisionTransformer
 
 
 DEVICES = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("norm_cls,fp32_cls", [
+    (torch.nn.LayerNorm, LayerNormFp32),
+    (torch.nn.RMSNorm, RmsNormFp32),
+])
+@pytest.mark.parametrize("affine", [False, True])
+def test_convert_weights_to_lp_force_fp32_norms(dtype, norm_cls, fp32_cls, affine):
+    class CustomNorm(norm_cls):
+        pass
+
+    norm = norm_cls(4, eps=1e-4, elementwise_affine=affine).eval()
+    with torch.no_grad():
+        for param in norm.parameters():
+            param.fill_(1.0001234)  # must not round through fp16/bf16
+    reference = deepcopy(norm)
+    parameters = dict(norm.named_parameters())
+
+    default = deepcopy(norm)
+    convert_weights_to_lp(default, dtype=dtype)
+    assert type(default) is norm_cls
+    assert all(p.dtype == dtype for p in default.parameters())
+
+    hook_outputs = []
+    norm.register_forward_hook(lambda module, args, output: hook_outputs.append(output))
+    model = torch.nn.ModuleDict(dict(norm=norm, alias=norm, custom=CustomNorm(4), proj=torch.nn.Linear(4, 4)))
+    convert_weights_to_lp(model, dtype=dtype, force_fp32_norms=True)
+
+    assert model["norm"] is model["alias"] is norm
+    assert type(norm) is fp32_cls and not norm.training
+    assert type(model["custom"]) is CustomNorm
+    assert model["custom"].weight.dtype == model["proj"].weight.dtype == dtype
+    assert norm.state_dict().keys() == reference.state_dict().keys()
+    for name, param in norm.named_parameters():
+        assert param is parameters[name] and param.dtype == torch.float32
+        torch.testing.assert_close(param, reference.get_parameter(name), atol=0, rtol=0)
+
+    x = torch.randn(2, 4, dtype=dtype, requires_grad=True)
+    ref_x = x.detach().float().requires_grad_()
+    out = norm(x)
+    expected = reference(ref_x).to(dtype)
+    assert out.dtype == dtype and hook_outputs[0] is out
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    out.square().sum().backward()
+    expected.square().sum().backward()
+    torch.testing.assert_close(x.grad, ref_x.grad.to(dtype), atol=0, rtol=0)
+    for name, param in norm.named_parameters():
+        torch.testing.assert_close(param.grad, reference.get_parameter(name).grad, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
@@ -367,3 +418,34 @@ def test_create_grad_scaler_selection(precision):
         assert type(scaler) is torch.amp.GradScaler
     else:
         assert scaler is None
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_frozen_batch_norm_low_precision(dtype):
+    """Frozen BN keeps fp32 stats but returns the input dtype, and keeps a timm BatchNormAct2d's activation."""
+    from open_clip.layers import FrozenBatchNorm2dFp32
+    from open_clip.utils import freeze_batch_norm_2d
+
+    model = CLIP(
+        embed_dim=32,
+        vision_cfg=dict(image_size=64, layers=[1, 1, 1, 1], width=16),
+        text_cfg=dict(context_length=8, vocab_size=64, width=32, heads=2, layers=1),
+        cast_dtype=dtype,
+    ).eval()
+    convert_weights_to_lp(model, dtype=dtype)
+    with torch.no_grad():
+        x = torch.randn(2, 3, 64, 64, dtype=dtype)
+        expected = model.encode_image(x)
+        model.lock_image_tower(unlocked_groups=0, freeze_bn_stats=True)
+        assert isinstance(model.visual.bn1, FrozenBatchNorm2dFp32)
+        assert model.visual.bn1.running_var.dtype == torch.float32
+        out = model.encode_image(x)
+    assert out.dtype == dtype
+    torch.testing.assert_close(out.float(), expected.float(), atol=5e-2, rtol=5e-2)
+
+    norm_act = pytest.importorskip("timm.layers").BatchNormAct2d(4).eval()
+    frozen = freeze_batch_norm_2d(norm_act)
+    assert frozen.act is norm_act.act
+    x = torch.randn(2, 4, 3, 3)
+    torch.testing.assert_close(frozen(x), norm_act(x), atol=1e-5, rtol=1e-5)
+    assert frozen(x.to(dtype)).dtype == dtype
