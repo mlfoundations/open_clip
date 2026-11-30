@@ -105,6 +105,8 @@ If model uses transformers tokenizers, ensure `transformers` is installed.
 
 See also this [[Clip Colab]](https://colab.research.google.com/github/mlfoundations/open_clip/blob/main/docs/Interacting_with_open_clip.ipynb).
 
+To visualize ViT attention maps, see [this example](docs/attention_maps.md).
+
 To compute billions of embeddings efficiently, you can use [clip-retrieval](https://github.com/rom1504/clip-retrieval) which has openclip support.
 
 ### Pretrained models
