@@ -1,5 +1,4 @@
 import torch
-import pytest
 
 
 def test_whisper_encoder_uses_gradient_checkpointing(monkeypatch):
