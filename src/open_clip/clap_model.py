@@ -8,7 +8,7 @@ from torch import nn
 
 from .model_traits import CLAP_TRAITS
 from .audio.config import CLIPAudioCfg
-from .model import CLIPTextCfg, _build_text_tower
+from .model import CLIPTextCfg, _build_text_tower, _compute_logits
 
 
 def _build_audio_tower(
@@ -71,25 +71,27 @@ class CLAP(nn.Module):
                 no_wd.add('text.' + n)
         return no_wd
 
-    def encode_audio(self, audio, normalize: bool = False):
+    def _encode_audio(self, audio, normalize: bool = False):
         if self._training_head:
             features = self.audio(audio, apply_proj=False)
         else:
             features = self.audio(audio)
         return F.normalize(features, dim=-1) if normalize else features
 
-    def encode_text(self, text, normalize: bool = False):
+    def encode_audio(self, audio, normalize: bool = False):
+        return self._encode_audio(audio, normalize=normalize)
+
+    def _encode_text(self, text, normalize: bool = False):
         features = self.text(text)
         return F.normalize(features, dim=-1) if normalize else features
 
+    def encode_text(self, text, normalize: bool = False):
+        return self._encode_text(text, normalize=normalize)
+
     def get_logits(self, audio, text):
-        audio_features = self.encode_audio(audio, normalize=True)
-        text_features = self.encode_text(text, normalize=True)
-        audio_logits = self.logit_scale.exp() * audio_features @ text_features.T
-        if self.logit_bias is not None:
-            audio_logits += self.logit_bias
-        text_logits = audio_logits.T
-        return audio_logits, text_logits
+        audio_features = self._encode_audio(audio, normalize=True)
+        text_features = self._encode_text(text, normalize=True)
+        return _compute_logits(audio_features, text_features, self.logit_scale.exp(), self.logit_bias)
 
     def forward(
             self,
@@ -97,12 +99,12 @@ class CLAP(nn.Module):
             text: Optional[torch.Tensor] = None,
     ):
         if self._training_head and audio is not None:
-            audio_features = self.encode_audio(audio, normalize=True)
+            audio_features = self._encode_audio(audio, normalize=True)
             audio_features = self.audio.proj(audio_features)
             audio_features = F.normalize(audio_features, dim=-1)
         else:
-            audio_features = self.encode_audio(audio, normalize=True) if audio is not None else None
-        text_features = self.encode_text(text, normalize=True) if text is not None else None
+            audio_features = self._encode_audio(audio, normalize=True) if audio is not None else None
+        text_features = self._encode_text(text, normalize=True) if text is not None else None
 
         if self.output_dict:
             out_dict = {

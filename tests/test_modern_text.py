@@ -55,7 +55,7 @@ def _modern_cfg(**kwargs):
 
 def _make_modern_text(
         attention_mode="causal", pool_type="eos", qk_norm=True, attn_gated=True, layers=3, eos_id=EOS_ID,
-        **overrides,
+        cast_dtype=None, **overrides,
 ):
     """Tower builder for the attention/pooling numerics tests (wider, variable-text, swiglu/rope defaults)."""
     cfg = CLIPTextCfg(
@@ -78,7 +78,7 @@ def _make_modern_text(
     )
     for k, v in overrides.items():
         setattr(cfg, k, v)
-    return ModernTextTransformer(cfg, output_dim=48).eval()
+    return ModernTextTransformer(cfg, output_dim=48, cast_dtype=cast_dtype).eval()
 
 
 def _right_padded_batch(lengths, total_len):
@@ -213,17 +213,29 @@ def test_modern_text_value_residual_params_and_grads():
     assert all(b.attn.vr_lambda.grad is not None for b in m.blocks[1:])
 
 
-def test_modern_text_low_precision_conversion():
-    """convert_weights_to_lp converts module weights but not standalone params (vr_lambda, pool.query,
-    reg_tokens); those stay fp32 and must cast at use, so fp16/bf16-converted towers still run."""
+@pytest.mark.parametrize("norm_type", ["rmsnorm", "layernorm"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_modern_text_low_precision_conversion(norm_type, dtype):
+    """precision='bf16'/'fp16' selects RmsNormFp32/LayerNormFp32 (kept fp32 by convert_weights_to_lp)
+    while converting weights and standalone params (vr_lambda, pool.query, reg_tokens) to dtype."""
+    from open_clip.layers import LayerNormFp32, RmsNormFp32
     from open_clip.model import convert_weights_to_lp
 
-    text = _right_padded_batch([6, 4], total_len=8)
-    for dtype in (torch.bfloat16, torch.float16):
-        m = _make_modern_text(pool_type="map", value_residual=True, reg_tokens=2, norm_placement="sandwich")
+    expected_norm = RmsNormFp32 if norm_type == "rmsnorm" else LayerNormFp32
+    devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    for device in devices:
+        text = _right_padded_batch([6, 4], total_len=8).to(device)
+        m = _make_modern_text(
+            pool_type="map", value_residual=True, reg_tokens=2, norm_placement="sandwich",
+            norm_type=norm_type, cast_dtype=dtype,
+        ).to(device)
         convert_weights_to_lp(m, dtype=dtype)
-        assert m.blocks[1].attn.vr_lambda.dtype == torch.float32  # standalone params stay fp32 by design
-        assert m.pool.query.dtype == torch.float32
+        assert isinstance(m.ln_final, expected_norm)
+        assert m.ln_final.weight.dtype == torch.float32
+        assert isinstance(m.blocks[0].attn.q_norm, expected_norm)
+        assert m.blocks[0].attn.q_norm.weight.dtype == torch.float32
+        assert m.blocks[1].attn.vr_lambda.dtype == dtype
+        assert m.pool.query.dtype == dtype
         with torch.no_grad():
             out = m(text)
         assert out.dtype == dtype

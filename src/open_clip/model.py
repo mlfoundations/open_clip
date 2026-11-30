@@ -20,6 +20,7 @@ from .model_traits import CLIP_TRAITS
 from .hf_model import HFTextEncoder
 from .modified_resnet import ModifiedResNet
 from .timm_model import TimmModel
+from .layers import RmsNormFp32
 from .transformer import (
     LayerNormFp32,
     LayerNorm,
@@ -170,6 +171,7 @@ class CLIPTextCfg:
     hf_proj_type: str = 'mlp'
     hf_pooler_type: str = 'mean_pooler'  # attentional pooling for HF models
     hf_model_config: Optional[dict] = None  # HF config overrides, e.g. {"hidden_dropout_prob": 0.0}
+    hf_model_dtype: Optional[str] = None  # target load dtype for HF tower ('float32', 'float16', 'bfloat16')
 
 
 def get_cast_dtype(precision: str):
@@ -318,7 +320,7 @@ def _build_text_tower(
     if text_cfg.text_arch == "modern":
         if text_cfg.hf_model_name:
             raise ValueError("text_arch='modern' cannot be combined with hf_model_name.")
-        text = ModernTextTransformer(text_cfg, output_dim=embed_dim)
+        text = ModernTextTransformer(text_cfg, output_dim=embed_dim, cast_dtype=cast_dtype)
     elif text_cfg.hf_model_name:
         text = HFTextEncoder(
             text_cfg.hf_model_name,
@@ -328,6 +330,7 @@ def _build_text_tower(
             pretrained=text_cfg.hf_model_pretrained,
             output_tokens=text_cfg.output_tokens,
             model_config=text_cfg.hf_model_config,
+            dtype=text_cfg.hf_model_dtype,
         )
     else:
         act_layer = QuickGELU if quick_gelu else nn.GELU
@@ -371,10 +374,20 @@ def _build_text_tower(
     return text
 
 
+def _squeeze_scalar(t):
+    if isinstance(t, torch.Tensor) and t.ndim > 0 and t.numel() == 1:
+        return t.squeeze()
+    return t
+
+
 def _compute_logits(image_features, text_features, logit_scale, logit_bias=None):
-    image_logits = logit_scale * image_features @ text_features.T
+    scale = _squeeze_scalar(logit_scale)
+    if not isinstance(scale, torch.Tensor) or scale.ndim == 0:
+        image_logits = (scale * image_features) @ text_features.T
+    else:
+        image_logits = scale * (image_features @ text_features.T)
     if logit_bias is not None:
-        image_logits += logit_bias
+        image_logits = image_logits + _squeeze_scalar(logit_bias)
     return image_logits, image_logits.T
 
 
@@ -762,40 +775,47 @@ class CustomTextCLIP(nn.Module):
             image_features, text_features, self.logit_scale.exp(), self.logit_bias, self.output_dict)
 
 
+_KEEP_FP32_MODULES = (LayerNormFp32, RmsNormFp32, nn.modules.batchnorm._BatchNorm)
+
+
 def convert_weights_to_lp(model: nn.Module, dtype=torch.float16):
-    """Convert applicable model parameters to low-precision (bf16 or fp16)"""
+    """Convert model weights to low-precision (bf16 or fp16) without rounding fp32-kept norms or logit scales.
 
-    def _convert_weights(l):
-        if isinstance(l, (nn.Conv1d, nn.Conv2d, nn.Linear)):
-            l.weight.data = l.weight.data.to(dtype)
-            if l.bias is not None:
-                l.bias.data = l.bias.data.to(dtype)
+    Leaves ``LayerNormFp32``, ``RmsNormFp32``, ``BatchNorm`` modules, RoPE ``*inv_freq`` buffers,
+    and top-level scalar ``logit_scale``/``logit_bias`` parameters (and their grads) in fp32.
+    """
+    fp32_tensor_ids = set()
+    for attr_name in ("logit_scale", "logit_bias"):
+        attr = getattr(model, attr_name, None)
+        if isinstance(attr, nn.Parameter) and attr.numel() == 1:
+            fp32_tensor_ids.add(id(attr))
+            if attr.grad is not None:
+                fp32_tensor_ids.add(id(attr.grad))
+    for buf_name, buf in model.named_buffers():
+        if buf_name.endswith("inv_freq"):
+            fp32_tensor_ids.add(id(buf))
 
-        if isinstance(l, Attention):
-            for attr in [*[f"{s}_proj_weight" for s in ["in", "q", "k", "v"]], "in_proj_bias", "bias_k", "bias_v"]:
-                tensor = getattr(l, attr, None)
-                if tensor is not None:
-                    tensor.data = tensor.data.to(dtype)
+    def _cast(t: torch.Tensor) -> torch.Tensor:
+        if not t.is_floating_point():
+            return t
+        if id(t) in fp32_tensor_ids:
+            return t.float()
+        return t.to(dtype)
 
-        if isinstance(l, (CLIP, TextTransformer, MultimodalTransformer, MultimodalDecoder)):
-            # convert text nn.Parameter projections / heads (nn.Linear variants are handled above)
-            for attr_name in ("text_projection", "lm_head"):
-                attr = getattr(l, attr_name, None)
-                if attr is not None and isinstance(attr, nn.Parameter):
-                    attr.data = attr.data.to(dtype)
+    visited = set()
 
-        if isinstance(l, VisionTransformer):
-            # convert vision nn.Parameter projections
-            attr = getattr(l, "proj", None)
-            if attr is not None:
-                attr.data = attr.data.to(dtype)
+    def _convert(module: nn.Module):
+        if id(module) in visited:
+            return
+        visited.add(id(module))
+        if isinstance(module, _KEEP_FP32_MODULES):
+            module.float()
+            return
+        module._apply(_cast, recurse=False)
+        for child in module.children():
+            _convert(child)
 
-        # MaMMUT model-level image->text kv projection (raw nn.Parameter)
-        attr = getattr(l, "map_viz2txt_kv", None)
-        if attr is not None:
-            attr.data = attr.data.to(dtype)
-
-    model.apply(_convert_weights)
+    _convert(model)
 
 
 convert_weights_to_fp16 = convert_weights_to_lp  # backwards compat

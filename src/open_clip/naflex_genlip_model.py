@@ -40,6 +40,7 @@ try:
 except ImportError:
     DropPath = None
 
+from .layers import LayerNormFp32, RmsNormFp32
 from .model_traits import GENLIP_TRAITS
 from .loss import fused_linear_cross_entropy
 from .pos_embed import factorized_pos_embed
@@ -120,12 +121,19 @@ _ACT_FN = {
 }
 
 
-def _make_norm_layer(norm_type: str, eps: float) -> Callable[[int], nn.Module]:
+def _make_norm_layer(
+        norm_type: str,
+        eps: float,
+        cast_dtype: Optional[torch.dtype] = None,
+) -> Callable[[int], nn.Module]:
     """Resolve the trunk norm flavor to a ``dim -> Module`` factory (threaded through the blocks, moderntext-style)."""
+    fp32_norm = cast_dtype in (torch.float16, torch.bfloat16)
     if norm_type == 'layernorm':
-        return lambda dim: nn.LayerNorm(dim, eps=eps)
+        cls = LayerNormFp32 if fp32_norm else nn.LayerNorm
+        return lambda dim: cls(dim, eps=eps)
     if norm_type == 'rmsnorm':
-        return lambda dim: nn.RMSNorm(dim, eps=eps)
+        cls = RmsNormFp32 if fp32_norm else nn.RMSNorm
+        return lambda dim: cls(dim, eps=eps)
     raise ValueError(f"unknown genlip norm_type={norm_type!r}")
 
 
@@ -467,7 +475,7 @@ class GenLipLayerScale(nn.Module):
         self.lambda1 = nn.Parameter(init_value * torch.ones(width))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x * self.lambda1
+        return x * self.lambda1.to(x.dtype)
 
 
 class GenLipBlock(nn.Module):
@@ -524,10 +532,10 @@ class GenLipBlock(nn.Module):
 class GenLipTrunk(nn.Module):
     """Stack of GenLIP blocks followed by a final LayerNorm (``ln_post``)."""
 
-    def __init__(self, cfg: NaFlexGenLipTrunkCfg):
+    def __init__(self, cfg: NaFlexGenLipTrunkCfg, cast_dtype: Optional[torch.dtype] = None):
         super().__init__()
         _validate_prefix_routing(cfg.prefix_routing)
-        norm_layer = _make_norm_layer(cfg.norm_type, cfg.layer_norm_eps)
+        norm_layer = _make_norm_layer(cfg.norm_type, cfg.layer_norm_eps, cast_dtype=cast_dtype)
         if not 0 <= cfg.prefix_layers <= cfg.depth:
             raise ValueError(f"prefix_layers={cfg.prefix_layers} must be in [0, depth={cfg.depth}]")
         if cfg.prefix_ffn_size < 0:
@@ -575,14 +583,18 @@ class GenLipPatchEmbed(nn.Module):
             width: int,
             norm_eps: float = 1e-6,
             norm_layer: Optional[Callable[[int], nn.Module]] = None,
+            cast_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
         patch_dim = vision_cfg.patch_size * vision_cfg.patch_size * vision_cfg.in_chans
+        fp32_norm = cast_dtype in (torch.float16, torch.bfloat16)
         # norm_pre follows the trunk norm policy when supplied; defaults to LayerNorm (back-compat).
         if norm_layer is None:
-            norm_layer = lambda dim: nn.LayerNorm(dim, eps=norm_eps)
+            ln_cls = LayerNormFp32 if fp32_norm else nn.LayerNorm
+            norm_layer = lambda dim: ln_cls(dim, eps=norm_eps)
         # input_norm is fixed to LayerNorm: its mean-centering is meaningful on raw (non-zero-mean) patch input.
-        self.norm_input = nn.LayerNorm(patch_dim) if vision_cfg.input_norm else None
+        input_norm_cls = LayerNormFp32 if fp32_norm else nn.LayerNorm
+        self.norm_input = input_norm_cls(patch_dim) if vision_cfg.input_norm else None
         self.proj = nn.Linear(patch_dim, width, bias=vision_cfg.proj_bias)
         # Optional post-projection norm: equalizes this modality's stream scale entering the shared trunk
         # (pre-norm blocks only normalize branch inputs; the residual stream carries raw embed scales).
@@ -994,9 +1006,11 @@ class NaFlexGenLip(nn.Module):
         self.context_length = text_cfg.context_length
 
         # Shared norm policy (trunk norm_type) applied to every body norm: patch/text pre-norms and the trunk.
-        norm_layer = _make_norm_layer(genlip_cfg.norm_type, genlip_cfg.layer_norm_eps)
+        norm_layer = _make_norm_layer(genlip_cfg.norm_type, genlip_cfg.layer_norm_eps, cast_dtype=cast_dtype)
         # image side
-        self.patch_embed = GenLipPatchEmbed(vision_cfg, width, norm_eps=genlip_cfg.layer_norm_eps, norm_layer=norm_layer)
+        self.patch_embed = GenLipPatchEmbed(
+            vision_cfg, width, norm_eps=genlip_cfg.layer_norm_eps, norm_layer=norm_layer, cast_dtype=cast_dtype,
+        )
         # text side
         self.text_embed = nn.Embedding(text_cfg.vocab_size, text_embed_dim, padding_idx=text_cfg.pad_id)
         self.in_proj = nn.Linear(text_embed_dim, width) if text_embed_dim != width else nn.Identity()
@@ -1007,15 +1021,13 @@ class NaFlexGenLip(nn.Module):
 
         # shared trunk + rotary
         self.rotary = GenLipRotaryEmbedding(genlip_cfg)
-        self.trunk = GenLipTrunk(genlip_cfg)
+        self.trunk = GenLipTrunk(genlip_cfg, cast_dtype=cast_dtype)
 
         self.visual = NaFlexGenLipVisualAdapter(
             self.patch_embed, self.trunk, self.rotary, vision_cfg, width, embed_dim,
         )
 
         self.init_weights()
-        if cast_dtype is not None:
-            self.to(dtype=cast_dtype)
 
     @torch.no_grad()
     def init_weights(self, std: float = 0.02):

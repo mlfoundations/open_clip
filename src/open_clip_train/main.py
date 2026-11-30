@@ -59,6 +59,17 @@ _logger = logging.getLogger('open_clip_train.main')
 LATEST_CHECKPOINT_NAME = "epoch_latest.pt"
 
 
+def _create_grad_scaler(precision: str, device):
+    """Create a GradScaler for fp16 AMP (DTensor reduces found_inf across FSDP2 shards automatically)."""
+    if precision != "amp":
+        return None
+    device_type = device.type if isinstance(device, torch.device) else str(device).split(":")[0]
+    try:
+        return torch.amp.GradScaler(device=device_type)
+    except (AttributeError, TypeError):
+        return torch.cuda.amp.GradScaler()
+
+
 def main(args):
     args = parse_args(args)
 
@@ -72,6 +83,19 @@ def main(args):
 
     # fully initialize distributed device environment
     device = init_distributed_device(args)
+
+    if args.fsdp and args.distributed and args.precision in ('bf16', 'fp16'):
+        if args.precision == 'bf16':
+            suggestion = (
+                "Use --precision 'amp_bf16' (fp32 master weights with FSDP2 mixed precision) "
+                "or --precision 'pure_bf16' (uniform bf16 weights)."
+            )
+        else:
+            suggestion = "Use --precision 'amp' (fp32 master weights with FSDP2 mixed precision)."
+        raise ValueError(
+            f"--fsdp is not compatible with static mixed --precision {args.precision!r} "
+            f"(FSDP2 requires uniform original parameter dtypes within each shard). {suggestion}"
+        )
 
     # get the name of the experiments
     if args.name is None:
@@ -389,9 +413,9 @@ def main(args):
     # When FSDP is on, autocast is always suppressed — MP policy handles dtype casting.
     fsdp_mp_dtype = None  # param_dtype for MixedPrecisionPolicy (None = no param casting)
     if args.fsdp:
-        if args.precision in ('amp', 'fp16', 'pure_fp16'):
+        if args.precision in ('amp', 'pure_fp16'):
             fsdp_mp_dtype = torch.float16
-        elif args.precision in ('amp_bf16', 'amp_bfloat16', 'bf16', 'pure_bf16'):
+        elif args.precision in ('amp_bf16', 'amp_bfloat16', 'pure_bf16'):
             fsdp_mp_dtype = torch.bfloat16
         # else: fp32 — fsdp_mp_dtype stays None (no param casting, fp32 reduce only)
 
@@ -469,15 +493,7 @@ def main(args):
                 f'Created {type(optimizer).__name__} ({args.opt}) optimizer: {defaults}'
             )
 
-        scaler = None
-        need_scaler = (args.precision == "amp")
-        if args.fsdp:
-            need_scaler = (fsdp_mp_dtype == torch.float16)
-        if need_scaler:
-            try:
-                scaler = torch.amp.GradScaler(device=device)
-            except (AttributeError, TypeError):
-                scaler = torch.cuda.amp.GradScaler()
+        scaler = _create_grad_scaler(args.precision, device)
 
     # optionally resume from a checkpoint
     start_epoch = 0

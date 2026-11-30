@@ -9,11 +9,20 @@ from torch.nn import functional as F
 
 
 class LayerNormFp32(nn.LayerNorm):
-    """Subclass torch's LayerNorm to handle fp16 (by casting to float32 and back)."""
+    """Subclass torch's LayerNorm to handle fp16/bf16 (by casting to float32 and back)."""
 
     def forward(self, x: torch.Tensor):
         orig_type = x.dtype
         x = F.layer_norm(x.to(torch.float32), self.normalized_shape, self.weight, self.bias, self.eps)
+        return x.to(orig_type)
+
+
+class RmsNormFp32(nn.RMSNorm):
+    """Subclass torch's RMSNorm to handle fp16/bf16 (by casting to float32 and back)."""
+
+    def forward(self, x: torch.Tensor):
+        orig_type = x.dtype
+        x = F.rms_norm(x.to(torch.float32), self.normalized_shape, self.weight, self.eps)
         return x.to(orig_type)
 
 
@@ -44,4 +53,5 @@ class LayerScale(nn.Module):
         nn.init.constant_(self.gamma, self.init_values)
 
     def forward(self, x):
-        return x.mul_(self.gamma) if self.inplace else x * self.gamma
+        gamma = self.gamma.to(x.dtype)
+        return x.mul_(gamma) if self.inplace else x * gamma

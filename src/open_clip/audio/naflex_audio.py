@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 
+from open_clip.layers import LayerNormFp32
 from open_clip.pos_embed import factorized_pos_embed
 
 
@@ -204,13 +205,17 @@ class MelPatchEmbed(nn.Module):
             width: int,
             norm_eps: float = 1e-6,
             norm_layer: Optional[Callable[[int], nn.Module]] = None,
+            cast_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
+        fp32_norm = cast_dtype in (torch.float16, torch.bfloat16)
         # norm_pre follows the trunk norm policy when supplied; defaults to LayerNorm (back-compat, e.g. CLAP).
         if norm_layer is None:
-            norm_layer = lambda dim: nn.LayerNorm(dim, eps=norm_eps)
+            ln_cls = LayerNormFp32 if fp32_norm else nn.LayerNorm
+            norm_layer = lambda dim: ln_cls(dim, eps=norm_eps)
         # input_norm is fixed to LayerNorm: its mean-centering is meaningful on raw (non-zero-mean) log-mel input.
-        self.norm_input = nn.LayerNorm(cfg.patch_dim) if cfg.input_norm else None
+        input_norm_cls = LayerNormFp32 if fp32_norm else nn.LayerNorm
+        self.norm_input = input_norm_cls(cfg.patch_dim) if cfg.input_norm else None
         self.proj = nn.Linear(cfg.patch_dim, width, bias=cfg.proj_bias)
         # Optional post-projection norm: equalizes the audio stream's scale entering the shared trunk
         # (mirrors GenLipPatchEmbed.norm_pre).

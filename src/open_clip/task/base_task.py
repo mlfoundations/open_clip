@@ -353,13 +353,13 @@ class TrainingTask(nn.Module):
         # Shard root trainable module (covers remaining params: embeddings, projections, logit_scale)
         fully_shard(self.trainable_module, **fsdp_kwargs)
 
-        # Register encode_text/encode_image as FSDP forward methods so they trigger
+        # Register encode_text/encode_image/encode_audio/get_logits as FSDP forward methods so they trigger
         # the same all-gather/reshard hooks as __call__. Without this, direct calls
-        # like build_zero_shot_classifier → model.encode_text() fail with DTensor errors.
+        # like build_zero_shot_classifier → model.encode_text() or model.get_logits() fail with DTensor errors.
         from torch.distributed.fsdp import register_fsdp_forward_method
         # Only register methods the model actually defines (e.g. GenLIP has encode_image but no encode_text).
         unwrapped = unwrap_model(self.trainable_module)
-        for method_name in ("encode_text", "encode_image"):
+        for method_name in ("encode_text", "encode_image", "encode_audio", "get_logits"):
             if hasattr(unwrapped, method_name):
                 register_fsdp_forward_method(self.trainable_module, method_name)
 

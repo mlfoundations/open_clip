@@ -57,3 +57,49 @@ def test_distill_clip_loss_with_logit_bias():
     assert "distill_loss" in losses
     assert not torch.isnan(losses["contrastive_loss"])
     assert not torch.isnan(losses["distill_loss"])
+
+
+def test_clip_loss_global_distributed_logit_bias_applied_to_both_directions(monkeypatch):
+    """Global distributed ClipLoss (world_size > 1, local_loss=False) must include logit_bias in both
+    logits_per_image and logits_per_text."""
+    monkeypatch.setattr(
+        loss_module,
+        "gather_features",
+        lambda img, txt, **kwargs: (torch.cat([img, img * 0.5], dim=0), torch.cat([txt, txt * 0.5], dim=0)),
+    )
+    loss_fn = loss_module.ClipLoss(local_loss=False, world_size=2, rank=0)
+    img = torch.randn(3, 8)
+    txt = torch.randn(3, 8)
+    scale = torch.tensor(5.0)
+    base_i, base_t = loss_fn.get_logits(img, txt, scale, logit_bias=None)
+
+    for bias in (torch.tensor(2.0), torch.tensor([2.0])):
+        logits_i, logits_t = loss_fn.get_logits(img, txt, scale, logit_bias=bias)
+        torch.testing.assert_close(logits_i.T, logits_t, atol=0, rtol=0)
+        torch.testing.assert_close(logits_i - base_i, torch.full_like(base_i, 2.0), atol=1e-5, rtol=0)
+        torch.testing.assert_close(logits_t - base_t, torch.full_like(base_t, 2.0), atol=1e-5, rtol=0)
+
+
+def test_clip_and_siglip_loss_feature_side_scaling():
+    """Scalar and 1-element fp32 logit_scale/logit_bias keep bf16 matmul dtype and scale features before matmul."""
+    for shape in ((), (1,)):
+        img = torch.randn(4, 16, dtype=torch.bfloat16, requires_grad=True)
+        txt = torch.randn(4, 16, dtype=torch.bfloat16, requires_grad=True)
+        scale = torch.nn.Parameter(torch.full(shape, 10.0, dtype=torch.float32))
+        bias = torch.nn.Parameter(torch.full(shape, -1.0, dtype=torch.float32))
+
+        logits_i, logits_t = loss_module.ClipLoss().get_logits(img, txt, scale)
+        assert logits_i.dtype == logits_t.dtype == torch.bfloat16
+        assert logits_i.grad_fn.name() == "MmBackward0"
+        (logits_i.sum() + logits_t.sum()).backward()
+        assert scale.grad.shape == shape and scale.grad.dtype == torch.float32
+
+        scale.grad = None
+        sig_logits = loss_module.SigLipLoss().get_logits(img, txt, scale)
+        assert sig_logits.dtype == torch.bfloat16
+        assert sig_logits.grad_fn.name() == "MmBackward0"
+        sig_logits_b = loss_module.SigLipLoss().get_logits(img, txt, scale, bias)
+        assert sig_logits_b.dtype == torch.bfloat16
+        sig_logits_b.sum().backward()
+        assert scale.grad.shape == shape and scale.grad.dtype == torch.float32
+        assert bias.grad.shape == shape and bias.grad.dtype == torch.float32

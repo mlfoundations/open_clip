@@ -583,6 +583,10 @@ def create_model(
         enable_default_image_weights = False  # for accurate logging
     if is_hf_text_model:
         text_cfg['hf_model_pretrained'] = enable_default_text_weights
+        if precision in ('fp16', 'pure_fp16'):
+            text_cfg.setdefault('hf_model_dtype', 'float16')
+        elif precision in ('bf16', 'pure_bf16'):
+            text_cfg.setdefault('hf_model_dtype', 'bfloat16')
     else:
         enable_default_text_weights = False  # for accurate logging
 
@@ -1023,26 +1027,13 @@ def _set_model_device_and_precision(
 ):
     if precision in ("fp16", "bf16"):
         dtype = torch.float16 if 'fp16' in precision else torch.bfloat16
-        # manual mixed precision that matches original OpenAI behaviour
-        if is_timm_model:
-            from .transformer import LayerNormFp32
-            # FIXME this is a bit janky, create timm based model in low-precision and
-            # then cast only LayerNormFp32 instances back to float32 so they don't break.
-            # Why? The convert_weights_to_lp fn only works with native models.
-            model.to(device=device, dtype=dtype)
-
-            def _convert_ln(m):
-                if isinstance(m, LayerNormFp32):
-                    m.weight.data = m.weight.data.to(torch.float32)
-                    m.bias.data = m.bias.data.to(torch.float32)
-
-            model.apply(_convert_ln)
-        else:
-            model.to(device=device)
-            convert_weights_to_lp(model, dtype=dtype)
+        # Cast before device transfer so fp32 weights are never resident on GPU.
+        convert_weights_to_lp(model, dtype=dtype)
+        model.to(device=device)
     elif precision in ("pure_fp16", "pure_bf16"):
         dtype = torch.float16 if 'fp16' in precision else torch.bfloat16
-        model.to(device=device, dtype=dtype)
+        model.to(dtype=dtype)
+        model.to(device=device)
     else:
         model.to(device=device)
 

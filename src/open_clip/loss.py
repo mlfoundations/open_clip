@@ -54,6 +54,21 @@ def gather_features(
     return all_image_features, all_text_features
 
 
+def _squeeze_scalar(t):
+    if isinstance(t, torch.Tensor) and t.ndim > 0 and t.numel() == 1:
+        return t.squeeze()
+    return t
+
+
+def _scaled_matmul(a, b, logit_scale):
+    # Scale features before matmul for scalar/1-element logit_scale so autograd doesn't retain
+    # an extra [B, B] unscaled similarity matrix for backward.
+    scale = _squeeze_scalar(logit_scale)
+    if not isinstance(scale, torch.Tensor) or scale.ndim == 0:
+        return (scale * a) @ b.T
+    return scale * (a @ b.T)
+
+
 class ClipLoss(nn.Module):
 
     def __init__(
@@ -89,6 +104,7 @@ class ClipLoss(nn.Module):
         return labels
 
     def get_logits(self, image_features, text_features, logit_scale, logit_bias=None):
+        bias = _squeeze_scalar(logit_bias) if logit_bias is not None else None
         if self.world_size > 1:
             all_image_features, all_text_features = gather_features(
                 image_features,
@@ -100,20 +116,20 @@ class ClipLoss(nn.Module):
             )
 
             if self.local_loss:
-                logits_per_image = logit_scale * image_features @ all_text_features.T
-                logits_per_text = logit_scale * text_features @ all_image_features.T
+                logits_per_image = _scaled_matmul(image_features, all_text_features, logit_scale)
+                logits_per_text = _scaled_matmul(text_features, all_image_features, logit_scale)
             else:
-                logits_per_image = logit_scale * all_image_features @ all_text_features.T
-                logits_per_text = logits_per_image.T
+                logits_per_image = _scaled_matmul(all_image_features, all_text_features, logit_scale)
+                if bias is not None:
+                    logits_per_image = logits_per_image + bias
+                return logits_per_image, logits_per_image.T
         else:
-            logits_per_image = logit_scale * image_features @ text_features.T
-            logits_per_text = logit_scale * text_features @ image_features.T
+            logits_per_image = _scaled_matmul(image_features, text_features, logit_scale)
+            logits_per_text = _scaled_matmul(text_features, image_features, logit_scale)
 
-        if logit_bias is not None:
-            logits_per_image += logit_bias
-            # The global text logits are a transpose view and already include this bias.
-            if self.world_size == 1 or self.local_loss:
-                logits_per_text += logit_bias
+        if bias is not None:
+            logits_per_image = logits_per_image + bias
+            logits_per_text = logits_per_text + bias
 
         return logits_per_image, logits_per_text
 
@@ -418,9 +434,9 @@ class SigLipLoss(nn.Module):
         return labels
 
     def get_logits(self, image_features, text_features, logit_scale, logit_bias=None):
-        logits = logit_scale * image_features @ text_features.T
+        logits = _scaled_matmul(image_features, text_features, logit_scale)
         if logit_bias is not None:
-            logits += logit_bias
+            logits = logits + _squeeze_scalar(logit_bias)
         return logits
 
     def _loss(self, image_features, text_features, logit_scale, logit_bias=None, negative_only=False):
