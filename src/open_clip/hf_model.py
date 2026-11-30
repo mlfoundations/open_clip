@@ -3,7 +3,7 @@
 Wraps HuggingFace transformers (https://github.com/huggingface/transformers) models for use as a text tower in CLIP model.
 """
 import re
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 import torch.nn as nn
@@ -96,6 +96,25 @@ class ClsLastHiddenStatePooler(nn.Module):
 
 _MODEL_TYPES_WITH_POOLING_LAYER_KWARG = {"bert", "roberta", "xlm-roberta"}
 
+_HF_DTYPE_MAP = {
+    "float32": torch.float32,
+    "fp32": torch.float32,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+}
+
+
+def _resolve_hf_dtype(dtype: Optional[Union[str, torch.dtype]]) -> torch.dtype:
+    if dtype is None:
+        return torch.float32
+    if isinstance(dtype, str):
+        if dtype not in _HF_DTYPE_MAP:
+            raise ValueError(f"Unsupported HFTextEncoder dtype: {dtype!r}")
+        return _HF_DTYPE_MAP[dtype]
+    return dtype
+
 
 def _auto_model_kwargs(config: PretrainedConfig, pooler_type: str):
     if config.model_type in _MODEL_TYPES_WITH_POOLING_LAYER_KWARG:
@@ -116,10 +135,12 @@ class HFTextEncoder(nn.Module):
             pretrained: bool = True,
             output_tokens: bool = False,
             model_config: Optional[dict] = None,
+            dtype: Optional[Union[str, torch.dtype]] = None,
     ):
         super().__init__()
         self.output_tokens = output_tokens
         self.output_dim = output_dim
+        load_dtype = _resolve_hf_dtype(dtype)
 
         if transformers is None:
             raise RuntimeError("Please `pip install transformers` to use pre-trained HuggingFace models")
@@ -134,13 +155,16 @@ class HFTextEncoder(nn.Module):
         else:
             self.config = config
 
-        # Some HF repos pin a low-precision dtype in their config (e.g. gte-modernbert: float16), which
-        # AutoModel.from_config honors -- leaving a fp16 transformer under the fp32 projection. open_clip
-        # builds towers fp32 and manages precision itself (--precision / convert_weights_to_lp), so clear it.
+        # Some HF repos pin a low-precision dtype in their config (e.g. gte-modernbert: float16) and
+        # transformers >= 5 defaults from_pretrained to dtype="auto" (falling back to checkpoint weight
+        # dtype). Pin load_dtype explicitly so fp32/amp builds stay fp32 while lp/pure builds load
+        # directly in half precision without inflating through fp32 first.
         if hasattr(self.config, "dtype"):  # transformers >= 5 renamed torch_dtype -> dtype
-            self.config.dtype = None
+            self.config.dtype = load_dtype
+            from_pretrained_dtype_kwargs = {"dtype": load_dtype}
         else:
-            self.config.torch_dtype = None
+            self.config.torch_dtype = load_dtype
+            from_pretrained_dtype_kwargs = {"torch_dtype": load_dtype}
 
         # Expose the pad id this tower masks with (see forward) so parent models can derive their
         # pad handling (loss ignore_index, generation defaults) from the tower. None when the HF
@@ -163,14 +187,15 @@ class HFTextEncoder(nn.Module):
         if config is None:
             if hasattr(self.config, "is_encoder_decoder") and self.config.is_encoder_decoder:
                 self.transformer = (
-                    AutoModel.from_pretrained(model_name_or_path, config=self.config)
+                    AutoModel.from_pretrained(
+                        model_name_or_path, config=self.config, **from_pretrained_dtype_kwargs)
                     if pretrained else AutoModel.from_config(self.config)
                 )
                 self.transformer = self.transformer.encoder
             else:
                 self.transformer = (
                     AutoModel.from_pretrained(
-                        model_name_or_path, config=self.config, **model_kwargs)
+                        model_name_or_path, config=self.config, **from_pretrained_dtype_kwargs, **model_kwargs)
                     if pretrained else
                     AutoModel.from_config(self.config, **model_kwargs)
                 )
@@ -207,6 +232,8 @@ class HFTextEncoder(nn.Module):
                 nn.ReLU(),
                 nn.Linear(output_dim, output_dim, bias=True),
             )
+        if load_dtype != torch.float32:
+            self.proj.to(dtype=load_dtype)
 
     def forward(self, x: TensorType, attention_mask: Optional[TensorType] = None):
         if attention_mask is not None:

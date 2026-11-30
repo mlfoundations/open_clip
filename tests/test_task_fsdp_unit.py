@@ -134,6 +134,34 @@ def test_prepare_fsdp_registers_forward_methods(monkeypatch):
     assert "encode_text" in reg_calls
     assert "encode_image" in reg_calls
 
+    # Models with encode_audio / get_logits also get those registered.
+    model.encode_audio = lambda audio: audio
+    model.get_logits = lambda a, t: (a, t)
+    reg_calls.clear()
+    task._fsdp_enabled = False
+    task.prepare_fsdp()
+    assert "encode_audio" in reg_calls
+    assert "get_logits" in reg_calls
+
+
+def test_clap_forward_bypasses_fsdp_registered_encode_methods(monkeypatch):
+    """CLAP.forward and get_logits must use _encode_audio/_encode_text so FSDP2's
+    register_fsdp_forward_method hooks do not reshard logit_scale before forward returns."""
+    import open_clip
+
+    model = open_clip.create_model("CLAP-HTSAT-tiny", precision="fp32", device="cpu").eval()
+    monkeypatch.setattr(model, "encode_audio", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("called encode_audio")))
+    monkeypatch.setattr(model, "encode_text", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("called encode_text")))
+
+    audio = {"waveform": torch.randn(1, 48000)}
+    text = torch.randint(1, 50, (1, model.context_length))
+    with torch.no_grad():
+        af, tf, ls = model(audio=audio, text=text)
+        la, lt = model.get_logits(audio, text)
+    assert af.shape[0] == tf.shape[0] == 1
+    assert ls.ndim == 0
+    assert la.shape == lt.shape == (1, 1)
+
 
 def test_prepare_fsdp_shards_submodules_and_root(monkeypatch):
     """prepare_fsdp shards discovered submodules then the root."""

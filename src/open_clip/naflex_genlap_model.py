@@ -129,10 +129,10 @@ class NaFlexGenLap(nn.Module):
         self.context_length = text_cfg.context_length
 
         # Shared norm policy (trunk norm_type) applied to every body norm: patch/text pre-norms and the trunk.
-        norm_layer = _make_norm_layer(genlap_cfg.norm_type, genlap_cfg.layer_norm_eps)
+        norm_layer = _make_norm_layer(genlap_cfg.norm_type, genlap_cfg.layer_norm_eps, cast_dtype=cast_dtype)
         # audio side
         self.audio_embed = MelPatchEmbed(
-            audio_naflex_cfg, width, norm_eps=genlap_cfg.layer_norm_eps, norm_layer=norm_layer,
+            audio_naflex_cfg, width, norm_eps=genlap_cfg.layer_norm_eps, norm_layer=norm_layer, cast_dtype=cast_dtype,
         )
         # text side (identical to GenLIP)
         self.text_embed = nn.Embedding(text_cfg.vocab_size, text_embed_dim, padding_idx=text_cfg.pad_id)
@@ -146,11 +146,9 @@ class NaFlexGenLap(nn.Module):
 
         # shared trunk + rotary
         self.rotary = GenLipRotaryEmbedding(genlap_cfg)
-        self.trunk = GenLipTrunk(genlap_cfg)
+        self.trunk = GenLipTrunk(genlap_cfg, cast_dtype=cast_dtype)
 
         self.init_weights()
-        if cast_dtype is not None:
-            self.to(dtype=cast_dtype)
 
     @torch.no_grad()
     def init_weights(self, std: float = 0.02):
