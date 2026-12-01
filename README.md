@@ -139,7 +139,7 @@ You can also load checkpoints from huggingface this way. To do so, download the 
 
 ```python
 # pretrained also accepts local paths
-model, _, preprocess = open_clip.create_model_and_transforms('ViT-B-32', pretrained='laion2b_s34b_b79k') 
+model, _, preprocess = open_clip.create_model_and_transforms('ViT-B-32', pretrained='/path/to/my/b32.pt')
 ```
 
 ### Audio-text models (CLAP 2)
