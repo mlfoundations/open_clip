@@ -325,13 +325,16 @@ torchrun --nproc_per_node 4 -m open_clip_train.main \
 
 #### Multi-Node
 
-The same script above works, so long as users include information about the number
-of nodes and host node.
+Run the following command on both nodes for a job with four GPUs per node.
+On each node, set `HOST_NODE_ADDR` to the same reachable rendezvous endpoint
+(e.g. `node1.example.com:29400`) and `JOB_ID` to the same unique ID for this run.
 
 ```bash
 cd open_clip/src
-torchrun --nproc_per_node=4 \
-    --rdzv_endpoint=$HOSTE_NODE_ADDR \
+torchrun --nnodes=2 --nproc-per-node=4 \
+    --rdzv-backend=c10d \
+    --rdzv-endpoint="$HOST_NODE_ADDR" \
+    --rdzv-id="$JOB_ID" \
     -m open_clip_train.main \
     --train-data '/data/cc12m/cc12m-train-{0000..2175}.tar' \
     --train-num-samples 10968539 \
