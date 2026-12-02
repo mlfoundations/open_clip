@@ -45,24 +45,24 @@ jobs:
         job: [ 1, 2, 3, 4 ]
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         fetch-depth: 0
         ref: ${{ inputs.manual_revision_test }}
         persist-credentials: false
     - name: Set up Python ${{ matrix.python }}
       id: pythonsetup
-      uses: actions/setup-python@v7
+      uses: actions/setup-python@v7.1.0
       with:
         python-version: ${{ matrix.python }}
     - name: Venv cache
       id: venv-cache
-      uses: actions/cache@v6
+      uses: actions/cache@v6.1.0
       with:
         path: .env
         key: venv-${{ matrix.os }}-${{ steps.pythonsetup.outputs.python-version }}-${{ hashFiles('requirements*', 'pyproject.toml') }}
     - name: Pytest durations cache
-      uses: actions/cache@v6
+      uses: actions/cache@v6.1.0
       with:
         path: .test_durations
         key: test_durations-${{ matrix.os }}-${{ steps.pythonsetup.outputs.python-version }}-${{ matrix.job }}-${{ github.run_id }}
@@ -119,7 +119,7 @@ jobs:
           tests
         jq -s -S 'add' durations_* > .test_durations
     - name: Collect pytest durations
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: pytest_durations_${{ matrix.os }}-${{ matrix.python }}-${{ matrix.job }}
         path: .test_durations

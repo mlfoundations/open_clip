@@ -10,16 +10,16 @@ jobs:
     permissions:
       contents: write # the Release step creates the tag and the GitHub release
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v2.8.0
       with:
         persist-credentials: false
-    - uses: actions-ecosystem/action-regex-match@v2
+    - uses: actions-ecosystem/action-regex-match@v2.0.2
       id: regex-match
       with:
         text: ${{ github.event.head_commit.message }}
         regex: '^Release ([^ ]+)'
     - name: Set up Python
-      uses: actions/setup-python@v2
+      uses: actions/setup-python@v2.3.4
       with:
         python-version: '3.10'
     - name: Install dependencies
