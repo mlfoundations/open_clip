@@ -49,6 +49,7 @@ jobs:
       with:
         fetch-depth: 0
         ref: ${{ inputs.manual_revision_test }}
+        persist-credentials: false
     - name: Set up Python ${{ matrix.python }}
       id: pythonsetup
       uses: actions/setup-python@v7

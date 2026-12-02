@@ -11,6 +11,8 @@ jobs:
       contents: write # the Release step creates the tag and the GitHub release
     steps:
     - uses: actions/checkout@v2
+      with:
+        persist-credentials: false
     - uses: actions-ecosystem/action-regex-match@v2
       id: regex-match
       with:
