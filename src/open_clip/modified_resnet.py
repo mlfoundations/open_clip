@@ -99,6 +99,7 @@ class ModifiedResNet(nn.Module):
     - Performs antialiasing strided convolutions, where an avgpool is prepended to convolutions with stride > 1
     - The final pooling layer is a QKV attention instead of an average pool
     """
+    output_stride: int = 32
 
     def __init__(
             self,
@@ -110,7 +111,8 @@ class ModifiedResNet(nn.Module):
     ):
         super().__init__()
         self.output_dim = output_dim
-        image_h, image_w = self.image_size = to_2tuple(image_size)
+        image_h, image_w = to_2tuple(image_size)
+        self.image_size = (image_h, image_w)
 
         # the 3-layer stem
         self.conv1 = nn.Conv2d(3, width // 2, kernel_size=3, stride=2, padding=1, bias=False)
@@ -132,7 +134,7 @@ class ModifiedResNet(nn.Module):
         self.layer4 = self._make_layer(width * 8, layers[3], stride=2)
 
         embed_dim = width * 32  # the ResNet feature dimension
-        self.grid_size = (image_h // 32, image_w // 32)
+        self.grid_size = (image_h // self.output_stride, image_w // self.output_stride)
         self.attnpool = AttentionPool2d(self.grid_size, embed_dim, heads, output_dim)
 
         self.init_parameters()
