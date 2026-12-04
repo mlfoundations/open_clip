@@ -288,24 +288,23 @@ class CenterCropOrPad(torch.nn.Module):
 
 
 class MaybeConvertMode:
-    """Perform PIL convert("RGB") iff PIL image.
-    """
+    """Convert PIL images to a mode, or decoded tensors to RGB."""
 
     def __init__(self, mode="RGB") -> None:
         super().__init__()
         self.mode = mode
 
     def __call__(self, pic):
-        """
-        Args:
-            pic (PIL Image or numpy.ndarray): Image to be converted to tensor.
-
-        Returns:
-            Tensor: Converted image.
-        """
-        # FIXME if we switched to torchvision v2 transforms, can handle image mode
-        #  conversion more consistently across all input types.
-        if isinstance(pic, (np.ndarray, torch.Tensor)):
+        if isinstance(pic, torch.Tensor):
+            if self.mode == 'RGB' and pic.ndim >= 3:
+                # Torchvision decodes L, LA, RGB, and RGBA as 1 to 4 channels.
+                channels = pic.shape[-3]
+                if channels in (1, 2):
+                    return pic[..., :1, :, :].expand(*pic.shape[:-3], 3, -1, -1)
+                if channels == 4:
+                    return pic[..., :3, :, :]
+            return pic
+        if isinstance(pic, np.ndarray):
             return pic
         return pic.convert(self.mode)
 
