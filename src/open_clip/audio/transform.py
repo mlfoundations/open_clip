@@ -1,6 +1,6 @@
 import random
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, Union
+from typing import Any, Dict, Optional, Union
 
 import numpy as np
 import torch
@@ -70,7 +70,12 @@ def float32_to_int16_torch(x: torch.Tensor) -> torch.Tensor:
     return (x * 32767.0).type(torch.int16)
 
 
-def _get_mel(audio_data: torch.Tensor, audio_cfg: Dict[str, Any]) -> torch.Tensor:
+def _get_mel(
+        audio_data: torch.Tensor,
+        audio_cfg: Dict[str, Any],
+        *,
+        max_frames: Optional[int] = None,
+) -> torch.Tensor:
     mel = log_mel_spectrogram(
         audio_data,
         sample_rate=audio_cfg.get("sample_rate", 48000),
@@ -79,6 +84,7 @@ def _get_mel(audio_data: torch.Tensor, audio_cfg: Dict[str, Any]) -> torch.Tenso
         n_mels=audio_cfg.get("mel_bins", 64),
         f_min=audio_cfg.get("fmin", 50),
         f_max=audio_cfg.get("fmax", 14000),
+        max_frames=max_frames,
     )
     return mel.T
 
