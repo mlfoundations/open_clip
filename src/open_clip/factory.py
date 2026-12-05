@@ -1182,6 +1182,9 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
         )
     elif task_cls is SigLIPTask:
         options.update(dist_impl=args.loss_dist_impl, chunk_size=getattr(args, 'siglip_chunk_size', 0))
+    elif task_cls is CLAPTask and args.siglip:
+        options['loss'] = SigLipLoss(rank=args.rank, world_size=args.world_size, dist_impl=args.loss_dist_impl,
+                                     chunk_size=getattr(args, 'siglip_chunk_size', 0))
     task = (task_cls(model, dist_model, **options) if task_cls is DistillCLIPTask
             else task_cls(model, **options))
     if naflex_data_config is not None:
