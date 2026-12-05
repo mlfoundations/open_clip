@@ -305,18 +305,14 @@ class AudioNaFlexPatchify:
         # for clips still shorter than one time patch is handled in mel_to_patches via patch_pad_mode.
         if waveform.shape[-1] < self.cfg.window_size:
             waveform = torch.cat([waveform, waveform.new_zeros(self.cfg.window_size - waveform.shape[-1])])
-        mel = _get_mel(waveform, self.mel_cfg)  # (T, n_mels)
 
+        max_frames = None
         if self.max_audio_tokens is not None:
-            # Total tokens = freq_tokens * time_tokens, so cap by WHOLE time columns (not a flat patch count):
-            # keep the first max_time time-patches -> freq_tokens * max_time <= max_audio_tokens, with every
-            # freq row preserved. Truncating the flattened patch list instead would drop entire freq rows
-            # under the freq-outer/time-inner ordering.
-            max_time = max(1, self.max_audio_tokens // self.cfg.freq_tokens)
+            # Cap whole time columns so every frequency row keeps the same number of patches.
+            max_time = self.max_audio_tokens // self.cfg.freq_tokens
             max_frames = max_time * self.cfg.patch_time
-            if mel.shape[0] > max_frames:
-                mel = mel[:max_frames]
 
+        mel = _get_mel(waveform, self.mel_cfg, max_frames=max_frames)  # (T, n_mels)
         return mel_to_patches(
             mel, self.cfg.patch_freq, self.cfg.patch_time, self.cfg.in_chans, pad_mode=self.cfg.patch_pad_mode,
         )

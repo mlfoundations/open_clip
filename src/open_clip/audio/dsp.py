@@ -138,10 +138,12 @@ def log_mel_spectrogram(
         f_min: float = 0.0,
         f_max: Optional[float] = None,
         win_length: Optional[int] = None,
+        *,
+        max_frames: Optional[int] = None,
 ) -> torch.Tensor:
     """Power mel spectrogram in dB (``10 * log10(max(x, 1e-10))``), shape (..., n_mels, frames).
 
-    Centered, reflect-padded STFT with a periodic Hann window.
+    Centered, reflect-padded STFT with a periodic Hann window, optionally limited to the first ``max_frames``.
     """
     win_length = win_length or n_fft
     f_max = float(sample_rate // 2) if f_max is None else f_max
@@ -150,13 +152,25 @@ def log_mel_spectrogram(
     fb = fb.to(device=waveform.device, dtype=waveform.dtype)
 
     shape = waveform.shape
+    x = waveform.reshape(-1, shape[-1])
+    center = True
+    if max_frames is not None:
+        pad = n_fft // 2
+        padded_samples = (max_frames - 1) * hop_length + n_fft
+        if shape[-1] + 2 * pad >= padded_samples + hop_length:
+            prefix_samples = padded_samples - pad
+            # Left reflection needs sample `pad`; any right reflection uses the original waveform end.
+            x = x[..., :max(prefix_samples, pad + 1)]
+            x = F.pad(x, (pad, max(0, prefix_samples - shape[-1])), mode="reflect")[..., :padded_samples]
+            center = False
+
     spec = torch.stft(
-        waveform.reshape(-1, shape[-1]),
+        x,
         n_fft=n_fft,
         hop_length=hop_length,
         win_length=win_length,
         window=window,
-        center=True,
+        center=center,
         pad_mode="reflect",
         return_complex=True,
     ).abs().pow(2.0)
