@@ -831,6 +831,46 @@ def wds_shard_head(
     return pipeline
 
 
+class FixedEpochPipeline(IterableDataset):
+    """Yield ``num_batches`` items per worker from ``pipeline``, restarting it each time it runs out.
+
+    Same contract as webdataset's ``with_epoch`` (restart the exhausted pipeline until the per-worker quota is
+    met), except that a full pass yielding nothing raises instead of restarting forever. Such a worker can never
+    reach its quota, and ``with_epoch`` would spin on it at full CPU without an error, stalling the whole loader.
+    That happens when a worker's shards hold fewer usable samples than one batch (training batches are built
+    with ``partial=False``), or when the decode/filter handlers drop every sample in them.
+    """
+
+    def __init__(self, pipeline, num_batches: int, batch_size: Optional[int] = None):
+        super().__init__()
+        self.pipeline = pipeline
+        self.num_batches = num_batches
+        self.batch_size = batch_size
+
+    def __iter__(self):
+        remaining = self.num_batches
+        while remaining > 0:
+            yielded = 0
+            for item in self.pipeline:
+                yield item
+                yielded += 1
+                remaining -= 1
+                if remaining <= 0:
+                    return
+            if not yielded:
+                worker_info = get_worker_info()
+                worker = f"worker {worker_info.id}" if worker_info is not None else "the main process"
+                batch_size = f" (--batch-size {self.batch_size})" if self.batch_size is not None else ""
+                raise RuntimeError(
+                    f"WebDataset training pipeline in {worker} produced no batches in a full pass over its "
+                    f"shards, so it can never yield the {self.num_batches} batches it owes this epoch. Each "
+                    f"data worker needs at least one full batch{batch_size} of usable samples from the shards "
+                    f"assigned to it. Use fewer --workers or a smaller --batch-size, more or larger shards, "
+                    f"--dataset-resampled, or check whether samples are being dropped (decode errors, "
+                    f"missing image/text)."
+                )
+
+
 def create_wds_loader(
         dataset, args, is_train, num_samples, shared_epoch, *, floor=False, naflex_batcher=None, **loader_kwargs,
 ):
@@ -848,7 +888,7 @@ def create_wds_loader(
         num_worker_batches = round_fn(num_batches / num_workers)
         num_batches = num_worker_batches * num_workers
         num_samples = num_batches * global_batch_size
-        dataset = dataset.with_epoch(num_worker_batches)
+        dataset = FixedEpochPipeline(dataset, num_worker_batches, batch_size=args.batch_size)
     else:
         num_batches = math.ceil(num_samples / args.batch_size)
 

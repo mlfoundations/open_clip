@@ -246,3 +246,48 @@ def test_wds_variable_text_length_bucketing_standard_vit():
         seq_len = batch["text"].shape[1]
         prefix = torch.arange(seq_len)[None, :] < valid.sum(dim=1)[:, None]
         assert torch.equal(valid, prefix)  # right-padded
+
+
+def _non_resampled_train_loader(test_name, *, batch_size, train_num_samples):
+    input_dir = build_inputs(test_name)
+    input_shards = os.path.join(input_dir, 'test_data_001.tar')  # 5 samples
+    args, preprocess_img, tokenizer = build_params(input_shards)
+    args.dataset_resampled = False
+    args.batch_size = batch_size
+    args.train_num_samples = train_num_samples
+    dataset = get_wds_dataset(args, preprocess_img, is_train=True, tokenizer=tokenizer, model_traits=CLIP_TRAITS)
+    return dataset.dataloader
+
+
+def test_wds_non_resampled_restarts_pass_to_fill_epoch():
+    """A non-resampled worker restarts its shard pass until it has produced its per-epoch batch quota."""
+    # 5 samples -> 2 full batches of 2 per pass; the epoch owes 5 batches, so the pipeline is restarted twice.
+    dataloader = _non_resampled_train_loader('restart_pass', batch_size=2, train_num_samples=10)
+    assert dataloader.num_batches == 5
+    batches = list(dataloader)
+    assert len(batches) == 5
+    assert all(len(batch["text"]) == 2 for batch in batches)
+
+
+def test_wds_worker_with_less_than_one_batch_raises_instead_of_hanging():
+    """A worker whose shards cannot fill a single batch must fail fast rather than restart its pass forever."""
+    import threading
+
+    # 5 samples < batch size 8: every pass drops the partial batch and yields nothing.
+    dataloader = _non_resampled_train_loader('empty_pass', batch_size=8, train_num_samples=5)
+    assert dataloader.num_batches == 1
+
+    result = {}
+
+    def consume():
+        try:
+            result["batches"] = len(list(dataloader))
+        except Exception as e:  # surfaced to the main thread below
+            result["error"] = e
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    thread.join(timeout=60)
+    assert not thread.is_alive(), "train loader hung on a worker that cannot produce a full batch"
+    assert isinstance(result.get("error"), RuntimeError), result
+    assert "produced no batches" in str(result["error"])

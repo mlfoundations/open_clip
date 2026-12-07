@@ -78,7 +78,10 @@ def test_epoch_rounding_accounts_for_workers_and_ranks(floor, batches, samples, 
     dataset = data.wds.DataPipeline([])
     info = data.create_wds_loader(dataset, args, True, 17, data.SharedEpoch(), floor=floor)
     assert (info.dataloader.num_batches, info.dataloader.num_samples) == (batches, samples)
-    assert dataset.nsamples == per_worker
+    epoch_dataset = info.dataloader.pipeline[0].dataset  # WebLoader wraps a single torch DataLoader
+    assert isinstance(epoch_dataset, data.FixedEpochPipeline)
+    assert epoch_dataset.pipeline is dataset
+    assert epoch_dataset.num_batches == per_worker
 
 
 def test_token_budget_bypasses_sample_count_lookup():
