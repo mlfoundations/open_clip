@@ -241,6 +241,10 @@ Running regression tests against a specific git revision or tag:
     OPEN_CLIP_TEST_REG_MODELS=models.txt python -m pytest -x -s -v -m regression_test
     ```
 
+#### Workflow actions
+
+The actions used in `.github/workflows` are locked to commits in `.github/workflows/actions.lock`. After adding or changing a `uses:` line, run `gh actions-lock` from the repository root and commit the updated file. It is a GitHub CLI extension, installed once with `gh extension install github/gh-actions-lock`.
+
 ### Sample single-process running code:
 
 ```bash
