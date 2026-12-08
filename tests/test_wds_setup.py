@@ -81,6 +81,26 @@ def test_epoch_rounding_accounts_for_workers_and_ranks(floor, batches, samples, 
     assert dataset.nsamples == per_worker
 
 
+def test_empty_worker_pass_raises_instead_of_looping():
+    import pickle
+
+    args = parse_args([])
+    args.batch_size, args.world_size, args.workers = 4, 1, 0
+    # 3 samples with partial=False drops the partial batch -> 0 batches per pass.
+    dataset = data.wds.DataPipeline([list(range(3)), data.wds.batched(4, partial=False)])
+    info = data.create_wds_loader(dataset, args, True, 3, data.SharedEpoch())
+    pickle.dumps(dataset)  # must stay picklable for spawn/forkserver workers
+    with pytest.raises(RuntimeError, match="yielded 0 batches"):
+        next(iter(info.dataloader))
+
+
+def test_epoch_smaller_than_one_batch_per_worker_raises():
+    args = parse_args([])
+    args.batch_size, args.world_size, args.workers = 2, 1, 2
+    with pytest.raises(ValueError, match="less than one batch per data worker"):
+        data.create_wds_loader(data.wds.DataPipeline([]), args, True, 3, data.SharedEpoch(), floor=True)
+
+
 def test_token_budget_bypasses_sample_count_lookup():
     args = parse_args([])
     args.train_num_samples = None
