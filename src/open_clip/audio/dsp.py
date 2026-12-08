@@ -155,6 +155,8 @@ def log_mel_spectrogram(
     x = waveform.reshape(-1, shape[-1])
     center = True
     if max_frames is not None:
+        if max_frames < 1:
+            raise ValueError(f"max_frames must be >= 1, got {max_frames}")
         pad = n_fft // 2
         padded_samples = (max_frames - 1) * hop_length + n_fft
         if shape[-1] + 2 * pad >= padded_samples + hop_length:

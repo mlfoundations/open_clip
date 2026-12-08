@@ -172,3 +172,24 @@ def test_dsp_cache_outside_inference_mode():
     x = torch.randn(1, 22050, requires_grad=True)
     log_mel_spectrogram(resample(x, 22050, 16000), 16000, 400, 160, 80, 50, 8000).sum().backward()
     assert x.grad is not None
+
+
+@pytest.mark.parametrize("n_fft,hop_length", [(1024, 480), (1025, 320), (64, 16)])
+def test_log_mel_max_frames_parity(n_fft, hop_length):
+    """Capped log_mel_spectrogram matches slicing the full centered STFT, including right-edge reflection."""
+    from open_clip.audio.dsp import log_mel_spectrogram
+
+    torch.manual_seed(0)
+    # Include a short length where max_frames = full - 1 needs right-edge reflection (prefix_samples > N),
+    # plus a long length well past the cap.
+    for length in (n_fft, n_fft + hop_length, n_fft + 6 * hop_length):
+        x = torch.randn(2, length)
+        full = log_mel_spectrogram(x, 48000, n_fft, hop_length, 64, 50, 14000)
+        total = full.shape[-1]
+        for max_frames in (1, max(1, total - 2), max(1, total - 1), total, total + 3):
+            capped = log_mel_spectrogram(x, 48000, n_fft, hop_length, 64, 50, 14000, max_frames=max_frames)
+            assert capped.shape[-1] == min(total, max_frames)
+            torch.testing.assert_close(capped, full[..., :max_frames], rtol=1e-5, atol=1e-5)
+
+    with pytest.raises(ValueError, match="max_frames must be >= 1"):
+        log_mel_spectrogram(torch.randn(n_fft), 48000, n_fft, hop_length, 64, max_frames=0)
