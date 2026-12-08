@@ -1324,9 +1324,9 @@ class ModernTextPool(nn.Module):
             weights = valid.to(x.dtype)
             return (x * weights.unsqueeze(-1)).sum(dim=1) / weights.sum(dim=1, keepdim=True).clamp(min=1)
         if self.pool_type == "eos":
-            # Pool at the first eos_id occurrence; rows without one (eos lost to truncation) fall back to the
-            # last valid (non-pad) token, which is where the eos would sit under the right-padded contract.
-            eos = text == eos_id
+            # Pool at the first valid eos_id occurrence; rows without one (eos lost to truncation) fall back to
+            # the last valid (non-pad) token, which is where the eos would sit under the right-padded contract.
+            eos = (text == eos_id) & valid
             last_valid = valid.long().sum(dim=1).sub(1).clamp(min=0)
             idx = torch.where(eos.any(dim=1), eos.int().argmax(dim=1), last_valid)
             return x[torch.arange(x.shape[0], device=x.device), idx]
@@ -1456,11 +1456,16 @@ class ModernTextTransformer(nn.Module):
         # keyed on the configured eos token id. eos_id has no config default and is validated below (and against
         # the tokenizer in get_tokenizer), so a stale/wrong id fails fast instead of pooling silently wrong.
         pool_type = "eos" if cfg.pool_type == "argmax" else cfg.pool_type
-        if pool_type == "eos" and cfg.eos_id is None:
-            raise ValueError(
-                "modern text 'eos' (or 'argmax') pooling requires text_cfg.eos_id "
-                "(must match the tokenizer eos/eot token id)."
-            )
+        if pool_type == "eos":
+            if cfg.eos_id is None:
+                raise ValueError(
+                    "modern text 'eos' (or 'argmax') pooling requires text_cfg.eos_id "
+                    "(must match the tokenizer eos/eot token id)."
+                )
+            if cfg.pad_id is not None and cfg.pad_id == cfg.eos_id:
+                raise ValueError(
+                    f"modern text 'eos' pooling requires distinct pad_id and eos_id, got both {cfg.eos_id}."
+                )
 
         if cfg.attention_mode not in ("causal", "bidirectional"):
             raise ValueError(f"unknown modern text attention_mode={cfg.attention_mode!r}")
@@ -1494,6 +1499,11 @@ class ModernTextTransformer(nn.Module):
         # padding_idx. Disable when the pad id is a real vocab token (SimpleTokenizer fills with 0 == '!').
         freeze_pad = getattr(cfg, 'freeze_pad_embed', None)
         freeze_pad = True if freeze_pad is None else bool(freeze_pad)
+        if freeze_pad and cfg.pad_id is not None and cfg.eos_id is not None and cfg.pad_id == cfg.eos_id:
+            raise ValueError(
+                f"freeze_pad_embed=True requires distinct pad_id and eos_id, got both {cfg.eos_id} "
+                f"(padding_idx would zero-freeze the eos embedding)."
+            )
         self.token_embedding = nn.Embedding(
             cfg.vocab_size, cfg.width, padding_idx=cfg.pad_id if freeze_pad else None)
         # Learned register tokens: prepended to the sequence (always valid) and excluded from pooling. In
@@ -2531,8 +2541,13 @@ class ModernMultimodalDecoder(nn.Module):
                 f"modern multimodal decoder pool_type={cfg.pool_type!r} not supported "
                 f"(use 'avg'/'mean', 'eos', or 'map')."
             )
-        if pool_type == 'eos' and cfg.eos_id is None:
-            raise ValueError("modern multimodal decoder 'eos' pooling requires multimodal_cfg.eos_id.")
+        if pool_type == 'eos':
+            if cfg.eos_id is None:
+                raise ValueError("modern multimodal decoder 'eos' pooling requires multimodal_cfg.eos_id.")
+            if cfg.pad_id is not None and cfg.pad_id == cfg.eos_id:
+                raise ValueError(
+                    f"modern multimodal decoder 'eos' pooling requires distinct pad_id and eos_id, got both {cfg.eos_id}."
+                )
         if getattr(cfg, 'reg_tokens', 0):
             raise ValueError("reg_tokens are not supported for the modern multimodal decoder.")
         if getattr(cfg, 'use_pad_mask', True) is False:
