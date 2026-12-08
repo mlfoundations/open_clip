@@ -831,6 +831,22 @@ def wds_shard_head(
     return pipeline
 
 
+def _require_non_empty_pass(src, *, num_batches: int, batch_size: int):
+    """Raise if a full pass yields nothing; with_epoch() would otherwise restart it forever."""
+    empty = True
+    for item in src:
+        empty = False
+        yield item
+    if empty:
+        worker_info = get_worker_info()
+        worker = f"worker {worker_info.id}" if worker_info is not None else "the main process"
+        raise RuntimeError(
+            f"WebDataset train pipeline in {worker} yielded 0 batches in a full shard pass "
+            f"(needs {num_batches} batches of --batch-size {batch_size}). "
+            f"Use fewer --workers, smaller --batch-size, --dataset-resampled, or check for dropped/corrupt samples."
+        )
+
+
 def create_wds_loader(
         dataset, args, is_train, num_samples, shared_epoch, *, floor=False, naflex_batcher=None, **loader_kwargs,
 ):
@@ -846,8 +862,14 @@ def create_wds_loader(
         num_batches = round_fn(num_samples / global_batch_size)
         num_workers = max(1, args.workers)
         num_worker_batches = round_fn(num_batches / num_workers)
+        if num_worker_batches < 1:
+            raise ValueError(
+                f"Train epoch of {num_samples} samples is less than one batch per data worker "
+                f"(--batch-size {args.batch_size} x world size {args.world_size} x {num_workers} worker(s))."
+            )
         num_batches = num_worker_batches * num_workers
         num_samples = num_batches * global_batch_size
+        dataset.append(partial(_require_non_empty_pass, num_batches=num_worker_batches, batch_size=args.batch_size))
         dataset = dataset.with_epoch(num_worker_batches)
     else:
         num_batches = math.ceil(num_samples / args.batch_size)
