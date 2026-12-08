@@ -470,6 +470,44 @@ def test_modern_eos_pooling_requires_eos_id():
             _make_modern_text(pool_type=pool, eos_id=None)
 
 
+def test_modern_eos_pooling_rejects_pad_eq_eos():
+    """pad_id == eos_id is incompatible with masked 'eos' pooling and with freeze_pad_embed=True."""
+    from open_clip.coca_model import MultimodalCfg
+    from open_clip.transformer import ModernMultimodalDecoder
+
+    for pool in ("eos", "argmax"):
+        with pytest.raises(ValueError, match="distinct pad_id and eos_id"):
+            _make_modern_text(pool_type=pool, pad_id=2, eos_id=2, freeze_pad_embed=False)
+        with pytest.raises(ValueError, match="distinct pad_id and eos_id"):
+            ModernMultimodalDecoder(
+                MultimodalCfg(
+                    text_arch="modern", context_length=8, vocab_size=64, width=32, heads=4, layers=2,
+                    pad_id=2, eos_id=2, pool_type=pool,
+                )
+            )
+    # Non-eos pooling still rejects pad_id == eos_id when freeze_pad_embed is active (default True),
+    # because padding_idx would zero-freeze the eos embedding; disabling freeze_pad_embed allows it.
+    with pytest.raises(ValueError, match="freeze_pad_embed=True requires distinct pad_id and eos_id"):
+        _make_modern_text(pool_type="mean", pad_id=2, eos_id=2)
+    _make_modern_text(pool_type="mean", pad_id=2, eos_id=2, freeze_pad_embed=False)
+
+
+@pytest.mark.parametrize("attention_mode", ["causal", "bidirectional"])
+def test_modern_eos_pooling_ignores_masked_trailing_eos(attention_mode):
+    """Explicit attention_mask masking out trailing eos_id falls back to the last valid token."""
+    torch.manual_seed(0)
+    model = ModernTextTransformer(_modern_cfg(attention_mode=attention_mode), output_dim=16).eval()
+    short = torch.tensor([[1, 7, 9]])
+    padded = torch.tensor([[1, 7, 9, 2, 0]])
+    mask = torch.tensor([[True, True, True, False, False]])
+
+    with torch.no_grad():
+        expected = model(short)
+        actual = model(padded, attention_mask=mask)
+
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
 def test_argmax_remaps_to_eos_pooling():
     """'argmax' (classic CLIP EOT pooling) and 'eos' produce identical features for the same weights."""
     torch.manual_seed(0)
