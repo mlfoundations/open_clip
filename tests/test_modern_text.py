@@ -463,6 +463,43 @@ def test_modern_pool_rejects_physical_last():
         _make_modern_text(pool_type="last")
 
 
+@pytest.mark.parametrize("attention_mode", ["causal", "bidirectional"])
+@pytest.mark.parametrize("pad_id, explicit_mask", [(0, True), (2, False)], ids=["explicit-mask", "shared-pad-eos"])
+def test_modern_eos_pooling_ignores_invalid_trailing_eos(attention_mode, pad_id, explicit_mask):
+    torch.manual_seed(0)
+    model = ModernTextTransformer(_modern_cfg(attention_mode=attention_mode, pad_id=pad_id), output_dim=16).eval()
+    short = torch.tensor([[1, 7, 9]])
+    padded = torch.tensor([[1, 7, 9, 2, 2]])
+    mask = torch.tensor([[True, True, True, False, False]]) if explicit_mask else None
+
+    with torch.no_grad():
+        expected = model(short)
+        actual = model(padded, attention_mask=mask)
+
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "tokens, valid, expected_idx",
+    [
+        ((2, 5, 2, 7, 2), (False, True, True, True, True), 2),
+        ((1, 5, 9, 7, 8), (False, True, False, True, False), 3),
+        ((1, 5, 2, 7, 8), (False, False, False, False, False), 0),
+    ],
+    ids=["first-valid-eos", "last-valid-with-gaps", "all-invalid"],
+)
+def test_modern_eos_pool_selects_valid_position(tokens, valid, expected_idx):
+    from open_clip.transformer import ModernTextPool
+
+    pool = ModernTextPool(width=1, pool_type="eos")
+    text = torch.tensor([tokens])
+    x = torch.arange(text.shape[1], dtype=torch.float32).reshape(1, -1, 1)
+
+    pooled = pool(x, text, torch.tensor([valid]), eos_id=2)
+
+    torch.testing.assert_close(pooled, x[:, expected_idx], rtol=0, atol=0)
+
+
 def test_modern_eos_pooling_requires_eos_id():
     """eos_id has no config default; 'eos' (and the 'argmax' remap) must fail fast without it."""
     for pool in ("eos", "argmax"):

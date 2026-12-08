@@ -1324,10 +1324,11 @@ class ModernTextPool(nn.Module):
             weights = valid.to(x.dtype)
             return (x * weights.unsqueeze(-1)).sum(dim=1) / weights.sum(dim=1, keepdim=True).clamp(min=1)
         if self.pool_type == "eos":
-            # Pool at the first eos_id occurrence; rows without one (eos lost to truncation) fall back to the
-            # last valid (non-pad) token, which is where the eos would sit under the right-padded contract.
-            eos = text == eos_id
-            last_valid = valid.long().sum(dim=1).sub(1).clamp(min=0)
+            assert eos_id is not None
+            # Use the first valid EOS, or the last valid position when EOS is missing (e.g. after truncation).
+            eos = (text == eos_id) & valid
+            positions = torch.arange(text.shape[1], device=text.device)
+            last_valid = torch.where(valid, positions, 0).amax(dim=1)  # position 0 if the row is all invalid
             idx = torch.where(eos.any(dim=1), eos.int().argmax(dim=1), last_valid)
             return x[torch.arange(x.shape[0], device=x.device), idx]
 
