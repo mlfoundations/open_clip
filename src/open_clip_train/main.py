@@ -475,6 +475,8 @@ def main(args):
                 pooler_in_head=args.text_pooler_in_head,
                 wd_exclude_patterns=args.wd_exclude_patterns,
                 fallback_list=args.opt_fallback_list,
+                text_lr=args.text_lr,
+                image_lr=args.image_lr,
             ),
             device=device,
             tensorize=use_tensor_learning_rate,

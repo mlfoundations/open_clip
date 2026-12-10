@@ -8,6 +8,7 @@ per-layer ordering lives in exactly one place per model.
 
 import fnmatch
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -46,6 +47,7 @@ class OptimizerCfg:
             only, e.g. ``timm/nadamuon``): matched params are flagged ``use_fallback=True`` so they use the AdamW
             fallback instead of Muon. Not valid for torch optimizers. The fallback LR scale and other
             optimizer-specific fallback settings go through ``opt_kwargs`` (e.g. ``fallback_lr_scale=0.5``).
+        text_lr, image_lr: optional tower base learning rates before layer-wise decay. Unset towers use ``lr``.
     """
 
     opt: str = "adamw"
@@ -62,6 +64,8 @@ class OptimizerCfg:
     pooler_in_head: bool = True
     wd_exclude_patterns: List[str] = field(default_factory=list)
     fallback_list: Optional[List[str]] = None
+    text_lr: Optional[float] = None
+    image_lr: Optional[float] = None
 
 
 def exclude_from_wd(name: str, param: nn.Parameter) -> bool:
@@ -230,6 +234,14 @@ def _tower_layer_groups_of(model: nn.Module, attr: str, pooler_in_head: bool):
     return None
 
 
+def _group_parameters(members):
+    for member in members:
+        if isinstance(member, nn.Parameter):
+            yield member
+        else:
+            yield from member.parameters()
+
+
 def _assign_group_scales(groups: List, layer_decay: float, param_scale: Dict[int, float]):
     """Fill ``param_scale[id(param)] = lr_scale`` for every parameter in the ordered ``groups``.
 
@@ -238,10 +250,32 @@ def _assign_group_scales(groups: List, layer_decay: float, param_scale: Dict[int
     scales = lr_scales_for_groups(groups, layer_decay)
     for name, members in groups:
         scale = scales[name]
-        for member in members:
-            params = [member] if isinstance(member, nn.Parameter) else member.parameters()
-            for p in params:
-                param_scale[id(p)] = scale
+        param_scale.update((id(p), scale) for p in _group_parameters(members))
+
+
+def _tower_base_lrs(
+        model: nn.Module,
+        text_lr: Optional[float],
+        image_lr: Optional[float],
+        pooler_in_head: bool,
+) -> Dict[int, float]:
+    base_lrs: Dict[int, float] = {}
+    if text_lr is not None:
+        text = getattr(model, "text", None)
+        if text is not None:
+            text_params = text.parameters()
+        else:
+            groups = _text_layer_groups_of(model, pooler_in_head)
+            if not groups:
+                raise ValueError("--text-lr requires a text tower.")
+            text_params = (p for _, members in groups for p in _group_parameters(members))
+        base_lrs.update((id(p), text_lr) for p in text_params)
+    if image_lr is not None:
+        visual = getattr(model, "visual", None)
+        if visual is None:
+            raise ValueError("--image-lr requires an image tower.")
+        base_lrs.update((id(p), image_lr) for p in visual.parameters())
+    return base_lrs
 
 
 def layer_decay_param_groups(
@@ -253,13 +287,16 @@ def layer_decay_param_groups(
         pooler_in_head: bool = True,
         exclude_fn: Optional[Callable[[str, nn.Parameter], bool]] = None,
         fallback_fn: Optional[Callable[[str], bool]] = None,
+        *,
+        text_lr: Optional[float] = None,
+        image_lr: Optional[float] = None,
 ) -> List[Dict]:
-    """Build optimizer param groups with layer-wise LR decay applied to the text / image / audio tower(s).
+    """Build optimizer param groups for layer-wise decay and optional tower base learning rates.
 
     Each decayed tower's parameters get an ``lr_scale`` from their ``layer_groups()`` depth (head/projection and
     adapter at 1.0, deeper layers geometrically smaller); everything else (an un-decayed tower, ``logit_scale``,
     ...) stays at ``lr_scale = 1.0``. Within each distinct ``lr_scale`` the usual weight-decay split is preserved,
-    so groups are keyed by ``(lr_scale, no_wd[, fallback])``.
+    and parameters with different base LR overrides go into different groups.
 
     Args:
         model: the full model (e.g. ``CLIP``/``CLAP``); the decayed tower(s) must expose ``layer_groups()``.
@@ -271,6 +308,7 @@ def layer_decay_param_groups(
         pooler_in_head: text pooler placement policy, see the towers' ``layer_groups``.
         exclude_fn: predicate selecting parameters that skip weight decay.
         fallback_fn: predicate selecting parameters routed to a hybrid optimizer's fallback (Muon-family).
+        text_lr, image_lr: optional absolute base learning rates for the text and image towers.
 
     Returns:
         A list of optimizer param-group dicts, each carrying ``params``, ``weight_decay``, ``lr_scale`` and a
@@ -297,16 +335,16 @@ def layer_decay_param_groups(
             raise ValueError("audio layer-wise LR decay requested but model.audio has no layer_groups().")
         _assign_group_scales(groups, audio_layer_decay, param_scale)
 
-    # Bucket every trainable parameter by (lr_scale, no_wd, fallback); params of un-decayed towers fall back to
-    # lr_scale 1.0, and fallback-matched groups are flagged so hybrid optimizers (Muon) route them to the fallback.
+    base_lrs = _tower_base_lrs(model, text_lr, image_lr, pooler_in_head)
     buckets: Dict[tuple, Dict] = {}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         scale = param_scale.get(id(p), 1.0)
+        tower_lr = base_lrs.get(id(p))
         no_wd = exclude_fn(name, p)
         fb = bool(fallback_fn(name)) if fallback_fn else False
-        key = (round(scale, 8), no_wd, fb)
+        key = (round(scale, 8), tower_lr, no_wd, fb)
         if key not in buckets:
             group = {
                 "params": [],
@@ -314,12 +352,15 @@ def layer_decay_param_groups(
                 "lr_scale": scale,
                 "group_name": f"lr_scale={scale:.4g}/{'no_wd' if no_wd else 'wd'}{'/fallback' if fb else ''}",
             }
+            if tower_lr is not None:
+                group["tower_lr"] = tower_lr
+                group["group_name"] = f"base_lr={tower_lr:g}/" + group["group_name"]
             if fb:
                 group["use_fallback"] = True
             buckets[key] = group
         buckets[key]["params"].append(p)
 
-    # Order groups head -> embeddings (largest lr_scale first) for readable logs / get_learning_rate.
+    # Order groups head -> embeddings (largest lr_scale first) for readable logs.
     return sorted(buckets.values(), key=lambda g: (-g["lr_scale"], g["group_name"]))
 
 
@@ -343,7 +384,7 @@ def create_optimizer(
 
     Param groups are always pre-built here (via :func:`make_wd_exclude`) and handed to the optimizer, so the full
     no-weight-decay policy and any layer-wise LR decay apply uniformly to both the AdamW and timm paths. The
-    two-group weight-decay split remains the default when no LLRD is requested.
+    two-group weight-decay split remains the default without LLRD or tower LR overrides.
 
     Args:
         model: the trainable module (e.g. ``task.trainable_module``), possibly wrapped by DDP / torch.compile /
@@ -362,6 +403,10 @@ def create_optimizer(
     model = unwrap_model(model)
     opt = cfg.opt.lower()
     weight_decay = cfg.weight_decay
+    for tower, lr in (("text", cfg.text_lr), ("image", cfg.image_lr)):
+        if lr is not None and (not math.isfinite(lr) or lr < 0):
+            raise ValueError(f"--{tower}-lr must be finite and non-negative, got {lr}.")
+    use_tower_lr = cfg.text_lr is not None or cfg.image_lr is not None
     # Validate, then treat a decay of 1.0 (or None) as "off". A factor outside (0, 1] would produce negative or
     # growing per-layer LRs once scaled, so reject it up front (0.0 and out-of-range raise; use 1.0/None for off).
     for name, decay in (
@@ -399,7 +444,7 @@ def create_optimizer(
     # make_wd_exclude is a superset of timm's split (it subsumes the model's no_weight_decay()), so this never
     # decays a parameter timm would have spared.
     exclude_fn = make_wd_exclude(model, cfg.wd_exclude_patterns)
-    if use_llrd:
+    if use_llrd or use_tower_lr:
         param_groups = layer_decay_param_groups(
             model,
             weight_decay,
@@ -409,6 +454,8 @@ def create_optimizer(
             cfg.pooler_in_head,
             exclude_fn,
             fallback_fn,
+            text_lr=cfg.text_lr,
+            image_lr=cfg.image_lr,
         )
     else:
         param_groups = wd_param_groups(model, weight_decay, exclude_fn, fallback_fn)
@@ -455,14 +502,15 @@ def create_optimizer(
     else:
         raise ValueError(f"Unknown optimizer {opt}")
 
-    # Apply the per-group lr_scale to the initial LRs now (groups are constructed at the base lr). The scheduler
-    # re-applies it each step, but doing it here means LLRD is correct before the first step and survives
-    # --skip-scheduler (which otherwise leaves every group at the unscaled base lr).
+    # Apply tower base LRs and layer scales before the first step, including with --skip-scheduler.
     assign_learning_rate(optimizer, cfg.lr)
     if tensorize:
         tensorize_learning_rate(optimizer, device)
 
-    if use_llrd:
+    if use_tower_lr:
+        _logger.info("Tower learning rates (text=%s, image=%s): %s",
+                     cfg.text_lr, cfg.image_lr, describe_param_groups(optimizer))
+    elif use_llrd:
         _logger.info(
             f"Layer-wise LR decay (text={text_layer_decay}, image={image_layer_decay}, "
             f"audio={audio_layer_decay}, pooler_in_head={cfg.pooler_in_head}): "
