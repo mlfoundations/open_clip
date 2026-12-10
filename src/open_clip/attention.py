@@ -7,7 +7,7 @@ Supports explicit string-based backend selection matching timm's ``attn_backend`
  * ``'varlen'`` - packed (unpadded) tokens with ``torch.nn.attention.varlen.varlen_attn`` (PyTorch >= 2.11,
    CUDA fp16/bf16; falls back to dense SDPA on CPU / fp32)
  * ``'flex'`` - ``torch.nn.attention.flex_attention`` with sparse ``BlockMask`` (PyTorch >= 2.6;
-   CPU inference requires ``torch.no_grad()``, falls back to dense SDPA on CPU with grad enabled)
+   falls back to dense SDPA on CPU)
 
 Covers:
  * Bidirectional padded self-attention (NaFlex encoder-only passes, bidirectional ModernText): all backends
@@ -232,8 +232,10 @@ def varlen_supported(x: torch.Tensor) -> bool:
 
 
 def flex_supported(x: torch.Tensor) -> bool:
-    """True when FlexAttention can run on ``x`` (CPU FlexAttention does not support backward)."""
-    return has_flex and not (x.device.type == 'cpu' and torch.is_grad_enabled())
+    """True when FlexAttention should run on ``x`` (falls back to dense SDPA on CPU)."""
+    # CPU flex_attention lacks backward support, triggers slow C++ Inductor compiles,
+    # and hits upstream AVX2 C++ codegen bugs (compile errors / NaNs).
+    return has_flex and x.device.type != 'cpu'
 
 
 def guard_all_invalid_rows(valid: torch.Tensor) -> torch.Tensor:
