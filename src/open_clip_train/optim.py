@@ -47,7 +47,9 @@ class OptimizerCfg:
             only, e.g. ``timm/nadamuon``): matched params are flagged ``use_fallback=True`` so they use the AdamW
             fallback instead of Muon. Not valid for torch optimizers. The fallback LR scale and other
             optimizer-specific fallback settings go through ``opt_kwargs`` (e.g. ``fallback_lr_scale=0.5``).
-        text_lr, image_lr: optional tower base learning rates before layer-wise decay. Unset towers use ``lr``.
+        text_lr, image_lr, audio_lr: optional base learning rates for the text / image / audio tower before
+            layer-wise decay (folded into per-group ``lr_scale`` as ``tower_lr / lr`` so all schedules, including
+            cooldown, scale proportionally). Unset towers use ``lr``.
     """
 
     opt: str = "adamw"
@@ -66,6 +68,7 @@ class OptimizerCfg:
     fallback_list: Optional[List[str]] = None
     text_lr: Optional[float] = None
     image_lr: Optional[float] = None
+    audio_lr: Optional[float] = None
 
 
 def exclude_from_wd(name: str, param: nn.Parameter) -> bool:
@@ -253,14 +256,16 @@ def _assign_group_scales(groups: List, layer_decay: float, param_scale: Dict[int
         param_scale.update((id(p), scale) for p in _group_parameters(members))
 
 
-def _tower_base_lrs(
+def _tower_lr_scales(
         model: nn.Module,
-        text_lr: Optional[float],
-        image_lr: Optional[float],
+        text_lr_scale: Optional[float],
+        image_lr_scale: Optional[float],
+        audio_lr_scale: Optional[float],
         pooler_in_head: bool,
 ) -> Dict[int, float]:
-    base_lrs: Dict[int, float] = {}
-    if text_lr is not None:
+    """Map each parameter id in an overridden tower to its tower-level ``lr_scale`` multiplier."""
+    tower_scale: Dict[int, float] = {}
+    if text_lr_scale is not None:
         text = getattr(model, "text", None)
         if text is not None:
             text_params = text.parameters()
@@ -269,13 +274,25 @@ def _tower_base_lrs(
             if not groups:
                 raise ValueError("--text-lr requires a text tower.")
             text_params = (p for _, members in groups for p in _group_parameters(members))
-        base_lrs.update((id(p), text_lr) for p in text_params)
-    if image_lr is not None:
+        tower_scale.update((id(p), text_lr_scale) for p in text_params)
+    if image_lr_scale is not None:
         visual = getattr(model, "visual", None)
         if visual is None:
             raise ValueError("--image-lr requires an image tower.")
-        base_lrs.update((id(p), image_lr) for p in visual.parameters())
-    return base_lrs
+        # Guard against unified single-trunk models (e.g. NaFlexGenLip) whose visual adapter references the
+        # shared vision+text model.trunk rather than owning a standalone image tower.
+        trunk = getattr(model, "trunk", None)
+        if trunk is not None and any(m is trunk for m in visual.modules()):
+            raise ValueError(
+                "--image-lr requires a separate image tower, but model.visual shares the unified model.trunk."
+            )
+        tower_scale.update((id(p), image_lr_scale) for p in visual.parameters())
+    if audio_lr_scale is not None:
+        audio = getattr(model, "audio", None)
+        if audio is None:
+            raise ValueError("--audio-lr requires an audio tower.")
+        tower_scale.update((id(p), audio_lr_scale) for p in audio.parameters())
+    return tower_scale
 
 
 def layer_decay_param_groups(
@@ -288,15 +305,17 @@ def layer_decay_param_groups(
         exclude_fn: Optional[Callable[[str, nn.Parameter], bool]] = None,
         fallback_fn: Optional[Callable[[str], bool]] = None,
         *,
-        text_lr: Optional[float] = None,
-        image_lr: Optional[float] = None,
+        text_lr_scale: Optional[float] = None,
+        image_lr_scale: Optional[float] = None,
+        audio_lr_scale: Optional[float] = None,
 ) -> List[Dict]:
-    """Build optimizer param groups for layer-wise decay and optional tower base learning rates.
+    """Build optimizer param groups for layer-wise decay and optional per-tower LR scaling.
 
     Each decayed tower's parameters get an ``lr_scale`` from their ``layer_groups()`` depth (head/projection and
-    adapter at 1.0, deeper layers geometrically smaller); everything else (an un-decayed tower, ``logit_scale``,
-    ...) stays at ``lr_scale = 1.0``. Within each distinct ``lr_scale`` the usual weight-decay split is preserved,
-    and parameters with different base LR overrides go into different groups.
+    adapter at 1.0, deeper layers geometrically smaller), multiplied by any tower-level ``*_lr_scale`` override;
+    everything else (an un-decayed, un-overridden tower, ``logit_scale``, ...) stays at ``lr_scale = 1.0``.
+    Within each distinct ``(layer_scale, tower_lr_scale)`` the usual weight-decay split is preserved, so groups
+    are keyed by ``(round(layer_scale, 8), tower_lr_scale, no_wd[, fallback])``.
 
     Args:
         model: the full model (e.g. ``CLIP``/``CLAP``); the decayed tower(s) must expose ``layer_groups()``.
@@ -308,14 +327,16 @@ def layer_decay_param_groups(
         pooler_in_head: text pooler placement policy, see the towers' ``layer_groups``.
         exclude_fn: predicate selecting parameters that skip weight decay.
         fallback_fn: predicate selecting parameters routed to a hybrid optimizer's fallback (Muon-family).
-        text_lr, image_lr: optional absolute base learning rates for the text and image towers.
+        text_lr_scale, image_lr_scale, audio_lr_scale: optional multiplicative base-LR scales (``tower_lr / lr``)
+            for the text, image, and audio towers, applied before layer-wise decay.
 
     Returns:
         A list of optimizer param-group dicts, each carrying ``params``, ``weight_decay``, ``lr_scale`` and a
         descriptive ``group_name``.
 
     Raises:
-        ValueError: if decay is requested for a tower that does not expose ``layer_groups()``.
+        ValueError: if decay is requested for a tower that does not expose ``layer_groups()``, or if a tower LR
+            scale is requested for a tower the model does not have.
     """
     exclude_fn = exclude_fn or make_wd_exclude(model)
     param_scale: Dict[int, float] = {}
@@ -335,16 +356,19 @@ def layer_decay_param_groups(
             raise ValueError("audio layer-wise LR decay requested but model.audio has no layer_groups().")
         _assign_group_scales(groups, audio_layer_decay, param_scale)
 
-    base_lrs = _tower_base_lrs(model, text_lr, image_lr, pooler_in_head)
+    tower_scale = _tower_lr_scales(model, text_lr_scale, image_lr_scale, audio_lr_scale, pooler_in_head)
     buckets: Dict[tuple, Dict] = {}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        scale = param_scale.get(id(p), 1.0)
-        tower_lr = base_lrs.get(id(p))
+        layer_scale = param_scale.get(id(p), 1.0)
+        t_scale = tower_scale.get(id(p), 1.0)
+        scale = layer_scale * t_scale
         no_wd = exclude_fn(name, p)
         fb = bool(fallback_fn(name)) if fallback_fn else False
-        key = (round(scale, 8), tower_lr, no_wd, fb)
+        # Preserve round(layer_scale, 8) for LLRD checkpoint compatibility when no tower LR is set,
+        # while keeping distinct tower multipliers (especially 0.0 vs tiny decayed layers) separate.
+        key = (0.0 if t_scale == 0.0 else round(layer_scale, 8), t_scale, no_wd, fb)
         if key not in buckets:
             group = {
                 "params": [],
@@ -352,9 +376,6 @@ def layer_decay_param_groups(
                 "lr_scale": scale,
                 "group_name": f"lr_scale={scale:.4g}/{'no_wd' if no_wd else 'wd'}{'/fallback' if fb else ''}",
             }
-            if tower_lr is not None:
-                group["tower_lr"] = tower_lr
-                group["group_name"] = f"base_lr={tower_lr:g}/" + group["group_name"]
             if fb:
                 group["use_fallback"] = True
             buckets[key] = group
@@ -403,10 +424,18 @@ def create_optimizer(
     model = unwrap_model(model)
     opt = cfg.opt.lower()
     weight_decay = cfg.weight_decay
-    for tower, lr in (("text", cfg.text_lr), ("image", cfg.image_lr)):
+    for tower, lr in (("text", cfg.text_lr), ("image", cfg.image_lr), ("audio", cfg.audio_lr)):
         if lr is not None and (not math.isfinite(lr) or lr < 0):
             raise ValueError(f"--{tower}-lr must be finite and non-negative, got {lr}.")
-    use_tower_lr = cfg.text_lr is not None or cfg.image_lr is not None
+    use_tower_lr = cfg.text_lr is not None or cfg.image_lr is not None or cfg.audio_lr is not None
+    if use_tower_lr and (cfg.lr is None or not math.isfinite(cfg.lr) or cfg.lr <= 0):
+        raise ValueError(
+            f"Per-tower learning rates (--text-lr / --image-lr / --audio-lr) require a finite positive --lr, "
+            f"got {cfg.lr}."
+        )
+    text_lr_scale = cfg.text_lr / cfg.lr if cfg.text_lr is not None else None
+    image_lr_scale = cfg.image_lr / cfg.lr if cfg.image_lr is not None else None
+    audio_lr_scale = cfg.audio_lr / cfg.lr if cfg.audio_lr is not None else None
     # Validate, then treat a decay of 1.0 (or None) as "off". A factor outside (0, 1] would produce negative or
     # growing per-layer LRs once scaled, so reject it up front (0.0 and out-of-range raise; use 1.0/None for off).
     for name, decay in (
@@ -454,8 +483,9 @@ def create_optimizer(
             cfg.pooler_in_head,
             exclude_fn,
             fallback_fn,
-            text_lr=cfg.text_lr,
-            image_lr=cfg.image_lr,
+            text_lr_scale=text_lr_scale,
+            image_lr_scale=image_lr_scale,
+            audio_lr_scale=audio_lr_scale,
         )
     else:
         param_groups = wd_param_groups(model, weight_decay, exclude_fn, fallback_fn)
@@ -507,14 +537,15 @@ def create_optimizer(
     if tensorize:
         tensorize_learning_rate(optimizer, device)
 
-    if use_tower_lr:
-        _logger.info("Tower learning rates (text=%s, image=%s): %s",
-                     cfg.text_lr, cfg.image_lr, describe_param_groups(optimizer))
-    elif use_llrd:
-        _logger.info(
-            f"Layer-wise LR decay (text={text_layer_decay}, image={image_layer_decay}, "
-            f"audio={audio_layer_decay}, pooler_in_head={cfg.pooler_in_head}): "
-            f"{describe_param_groups(optimizer)}"
-        )
+    if use_tower_lr or use_llrd:
+        parts = []
+        if use_tower_lr:
+            parts.append(f"tower_lr=(text={cfg.text_lr}, image={cfg.image_lr}, audio={cfg.audio_lr})")
+        if use_llrd:
+            parts.append(
+                f"layer_decay=(text={text_layer_decay}, image={image_layer_decay}, "
+                f"audio={audio_layer_decay}, pooler_in_head={cfg.pooler_in_head})"
+            )
+        _logger.info(f"Per-group LR scaling ({', '.join(parts)}): {describe_param_groups(optimizer)}")
 
     return optimizer

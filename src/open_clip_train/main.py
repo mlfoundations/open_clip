@@ -477,6 +477,7 @@ def main(args):
                 fallback_list=args.opt_fallback_list,
                 text_lr=args.text_lr,
                 image_lr=args.image_lr,
+                audio_lr=args.audio_lr,
             ),
             device=device,
             tensorize=use_tensor_learning_rate,
