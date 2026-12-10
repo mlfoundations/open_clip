@@ -1,3 +1,15 @@
+## 4.3.0
+
+* **CLAP and audio preprocessing.** Replaced HTSAT's `torchlibrosa` dependency with a native PyTorch frontend that loads existing checkpoints. Fused CLAP now uses the whole clip for its global view. NaFlex audio limits spectrogram computation to the patch-token budget, and CLAP training honors `--siglip`.
+* **Mixed precision and FSDP2.** Unified `bf16` and `fp16` weight conversion across native, timm, Hugging Face, and audio towers. Sensitive normalization layers and logit scales retain `fp32` precision. Fixed frozen BatchNorm and CLAP encoding under FSDP2. Distributed FSDP2 training now reports incompatible static precision settings early.
+* **NaFlex GenLIP and GenLAP.** Added optional attention and feed-forward parameters dedicated to image or audio prefix tokens, plus optional learned position embeddings for each patch-grid axis.
+* **Text-tower freezing.** Locked text layers now freeze LayerNorm weights by default. Pass `--no-lock-text-freeze-layer-norm` to keep BERT-style Hugging Face LayerNorms trainable. Hugging Face text encoders also honor requests to disable gradient checkpointing.
+* **Training data and checkpoints.** Fixed WebDataset sample counts across shard directories and reshuffled repeated shards on each pass. Training now fails promptly when a worker yields no batches. Fixed `--delete-previous-checkpoint` so it removes the correct saved epoch.
+* **Image preprocessing and vision models.** Fixed uint8 tensor scaling, aspect-ratio resizing for tensor inputs, and handling of explicit zero normalization values. Training transforms honor the requested interpolation, and CSV images load as RGB. Fixed ModifiedResNet stem BatchNorm freezing, added attention-pool position resizing when changing input resolution, and corrected `ViTamin-XL-384` to use 384px inputs.
+* **Captioning and text pooling.** CoCa caption decoders honor `force_context_length`, generation falls back to `seq_len` when no length is set, and legacy CoCa vision towers correctly normalize intermediate features. Modern text EOS pooling ignores padding and rejects conflicting pad and EOS token IDs.
+* **Checkpoint loading and Hugging Face Hub.** Improved handling of partial and distributed checkpoints. Pretrained downloads work without a `Content-Length` header, Hub reads and uploads honor explicit tokens, and exported TikToken assets use portable relative paths.
+* **Documentation and release tooling.** Added an attention-map visualization guide, corrected the CoCa fine-tuning and multi-node `torchrun` examples, and tightened release-workflow permissions.
+
 ## 4.2.1
 
 First 4.x release on PyPI. See the [migration guide](docs/MIGRATING_3_TO_4.md) for breaking changes when upgrading from 3.x.

@@ -7,7 +7,7 @@ name = "open_clip_torch"
 # NOTE for full list of authors see https://github.com/mlfoundations/open_clip?tab=readme-ov-file#citing
 # below covers most active / recent maintainers
 authors = [
-    {name = "Ross Wightman", email = "ross@huggingface.co"},
+    {name = "Ross Wightman"},
     {name = "Gabriel Ilharco"},
     {name = "Mitchell Wortsman"},
     {name = "Romain Beaumont"},
