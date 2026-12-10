@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from open_clip.model import CLIPTextCfg, CLIPVisionCfg, CustomTextCLIP
 from open_clip.task import CLIPTask
 from open_clip.task.base_task import TrainingTask
 
@@ -227,3 +228,142 @@ def test_state_dict_normalizes_scalars_by_default():
     # Non-FSDP state_dict doesn't normalize (only FSDP path does)
     # But the raw model state_dict just returns whatever shape it has
     assert "state_dict" in sd
+
+
+@pytest.fixture
+def mock_fsdp_sharding(monkeypatch):
+    cfsdp = pytest.importorskip("torch.distributed._composable.fsdp")
+    fsdp = pytest.importorskip("torch.distributed.fsdp")
+    monkeypatch.setattr(cfsdp, "fully_shard", lambda m, **kw: None)
+    monkeypatch.setattr(fsdp, "register_fsdp_forward_method", lambda m, n: None)
+
+
+def _modern_clip(nonscalar_logit_scale=False):
+    return CustomTextCLIP(
+        embed_dim=1,
+        vision_cfg=CLIPVisionCfg(
+            layers=1, width=16, head_width=8, patch_size=4, image_size=8
+        ),
+        text_cfg=CLIPTextCfg(
+            text_arch="modern",
+            context_length=8,
+            vocab_size=32,
+            width=16,
+            heads=2,
+            layers=2,
+            eos_id=2,
+            proj_bias=True,
+            value_residual=True,
+        ),
+        init_logit_bias=-0.5,
+        nonscalar_logit_scale=nonscalar_logit_scale,
+    )
+
+
+def _export_weights(task, inference):
+    return (
+        task.state_dict_for_inference()
+        if inference
+        else task.state_dict()["state_dict"]
+    )
+
+
+@pytest.mark.parametrize("inference", [False, True], ids=["training", "inference"])
+@pytest.mark.parametrize(
+    "nonscalar_logit_scale", [False, True], ids=["scalar_logits", "vector_logits"]
+)
+def test_fsdp_exports_preserve_parameter_shapes(
+    mock_fsdp_sharding, inference, nonscalar_logit_scale
+):
+    model = _modern_clip(nonscalar_logit_scale)
+    task = TrainingTask(model, verbose=False)
+    expected = model.state_dict()
+    torch.testing.assert_close(_export_weights(task, inference), expected)
+
+    task.prepare_fsdp()
+    task.normalize_checkpoint_scalars = False
+    torch.testing.assert_close(_export_weights(task, inference), model.state_dict())
+
+    task.normalize_checkpoint_scalars = True
+    saved = _export_weights(task, inference)
+    fresh = _modern_clip(nonscalar_logit_scale)
+    fresh.load_state_dict(saved, strict=True)
+    logit_shape = (1,) if nonscalar_logit_scale else ()
+    assert saved["logit_scale"].shape == saved["logit_bias"].shape == logit_shape
+    assert saved["text.blocks.1.attn.vr_lambda"].shape == (1,)
+    assert saved["text.text_projection.bias"].shape == (1,)
+    torch.testing.assert_close(fresh.state_dict(), expected)
+
+    resumed_model = _modern_clip(nonscalar_logit_scale)
+    resumed = TrainingTask(resumed_model, verbose=False).prepare_fsdp()
+    resumed.load_state_dict({"state_dict": saved}, strict=True)
+    torch.testing.assert_close(resumed_model.state_dict(), model.state_dict())
+
+
+def test_fsdp_export_preserves_shapes_for_shared_module_keys(mock_fsdp_sharding):
+    model = TinyFSDPModel()
+    model.block = nn.Linear(3, 1)
+    model.block.temperature = nn.Parameter(torch.tensor(0.25))
+    model.shared_block = model.block
+    expected = model.state_dict()
+
+    task = TrainingTask(model, verbose=False).prepare_fsdp()
+    torch.testing.assert_close(task.state_dict()["state_dict"], expected)
+
+
+@pytest.mark.parametrize("inference", [False, True], ids=["training", "inference"])
+@pytest.mark.parametrize(
+    "precompiled", [False, True], ids=["compile_during_fsdp", "compile_before_fsdp"]
+)
+def test_fsdp_compiled_exports_normalize_canonical_keys(
+    mock_fsdp_sharding, monkeypatch, inference, precompiled
+):
+    from torch.distributed.checkpoint import state_dict as dcp_state_dict
+
+    model = _modern_clip()
+    model.text.blocks[1].temperature = nn.Parameter(torch.tensor(0.25))
+    expected = model.state_dict()
+    task = TrainingTask(model, verbose=False)
+    if precompiled:
+        task.compile(target="blocks", backend="eager")
+    task.prepare_fsdp(
+        compile_blocks=not precompiled, compile_kwargs={"backend": "eager"}
+    )
+
+    # Exercise exports when collected weights retain the wrappers' raw keys.
+    monkeypatch.setattr(
+        dcp_state_dict,
+        "get_model_state_dict",
+        lambda model, *, options: model.state_dict(),
+    )
+    raw = model.state_dict()
+    assert raw["text.blocks.1._orig_mod.temperature"].shape == (1,)
+    assert raw["text.blocks.1._orig_mod.attn.vr_lambda"].shape == (1,)
+
+    saved = _export_weights(task, inference)
+    assert saved.keys() == expected.keys()
+    torch.testing.assert_close(saved, expected)
+
+
+def test_fsdp_resume_loads_canonical_keys_into_compiled_blocks(mock_fsdp_sharding):
+    source = _modern_clip()
+    source.text.blocks[1].temperature = nn.Parameter(torch.tensor(0.25))
+    with torch.no_grad():
+        source.logit_scale.fill_(2.0)
+        source.text.blocks[1].attn.vr_lambda.fill_(0.75)
+    saved = source.state_dict()
+
+    target = _modern_clip()
+    target.text.blocks[1].temperature = nn.Parameter(torch.tensor(0.0))
+    resumed = TrainingTask(target, verbose=False)
+    resumed.prepare_fsdp(compile_blocks=True, compile_kwargs={"backend": "eager"})
+    resumed.load_state_dict({"state_dict": saved}, strict=True)
+
+    raw = target.state_dict()
+    torch.testing.assert_close(raw["logit_scale"], torch.tensor([2.0]))
+    torch.testing.assert_close(
+        raw["text.blocks.1._orig_mod.temperature"], torch.tensor([0.25])
+    )
+    torch.testing.assert_close(
+        raw["text.blocks.1._orig_mod.attn.vr_lambda"], torch.tensor([0.75])
+    )
