@@ -549,8 +549,10 @@ def evaluate(task, data, epoch, args, tb_writer=None, tokenizer=None):
         gen_loss_pad_id = getattr(get_model_from_task(task), 'pad_id', 0)
         all_primary_features, all_text_features = [], []
         with torch.inference_mode():
-            for i, batch in enumerate(iter_eval_batches(
-                    dataloader if is_rank0 else None, device, args.rank, use_fsdp_eval)):
+            eval_batches = iter_eval_batches(
+                dataloader if is_rank0 else None, device, args.rank, use_fsdp_eval,
+            )
+            for i, batch in enumerate(eval_batches):
                 batch = dummy_batch if use_fsdp_eval and not is_rank0 else task.prepare_batch(batch, device, input_dtype)
 
                 with autocast():

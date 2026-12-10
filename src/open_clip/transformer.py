@@ -1713,9 +1713,9 @@ class ModernTextTransformer(nn.Module):
                 )
             )
             if (
-                    self.attn_backend == 'varlen'
-                    and (attention_mask is not None or has_reserved_pad)
-                    and _varlen_supported_device_dtype(text.device, dtype)
+                self.attn_backend == 'varlen'
+                and (attention_mask is not None or has_reserved_pad)
+                and _varlen_supported_device_dtype(text.device, dtype)
             ):
                 key_valid = valid
                 if num_prefix:
@@ -2881,7 +2881,8 @@ class ModernMultimodalDecoder(nn.Module):
             if self.grad_checkpointing and not torch.jit.is_scripting():
                 x, v_first = checkpoint(
                     block, x, rope_embed, attn_mask, is_causal, v_first, context, context_attn_mask,
-                    use_reentrant=False)
+                    use_reentrant=False,
+                )
             else:
                 x, v_first = block(
                     x, rope_embed=rope_embed, attn_mask=attn_mask, is_causal=is_causal, v_first=v_first,
@@ -3056,7 +3057,8 @@ class ModernMultimodalTransformer(nn.Module):
             if self.grad_checkpointing and not torch.jit.is_scripting():
                 x, v_first = checkpoint(
                     block, x, rope_embed, None, True, v_first, context, context_attn_mask,
-                    use_reentrant=False)
+                    use_reentrant=False,
+                )
             else:
                 x, v_first = block(
                     x, rope_embed=rope_embed, attn_mask=None, is_causal=True, v_first=v_first,

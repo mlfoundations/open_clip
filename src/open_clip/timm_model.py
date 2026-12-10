@@ -323,14 +323,14 @@ class TimmModel(nn.Module):
         if output_extra_tokens:
             extra_args['return_prefix_tokens'] = True
         trunk_output = self.trunk.forward_intermediates(
-                x,
-                indices=indices,
-                intermediates_only=intermediates_only,
-                norm=normalize_intermediates,
-                stop_early=stop_early,
-                output_fmt=output_fmt,
-                **extra_args,
-            )
+            x,
+            indices=indices,
+            intermediates_only=intermediates_only,
+            norm=normalize_intermediates,
+            stop_early=stop_early,
+            output_fmt=output_fmt,
+            **extra_args,
+        )
 
         return_dict = {}
         intermediates = trunk_output if intermediates_only else trunk_output[1]

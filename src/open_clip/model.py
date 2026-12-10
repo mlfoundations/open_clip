@@ -519,10 +519,10 @@ class CLIP(nn.Module):
                 applied = True
 
         if (
-                not applied
-                and cfg.default is not None
-                and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
-                and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
+            not applied
+            and cfg.default is not None
+            and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
+            and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
         ):
             raise ValueError(
                 f"attn_backend={cfg.default!r} is not supported by vision tower {type(self.visual).__name__}."
@@ -747,12 +747,14 @@ class CustomTextCLIP(nn.Module):
             applied = True
 
         if (
-                not applied
-                and cfg.default is not None
-                and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
-                and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
+            not applied
+            and cfg.default is not None
+            and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
+            and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
         ):
-            raise ValueError(f"attn_backend={cfg.default!r} is not supported by any tower on this CustomTextCLIP model.")
+            raise ValueError(
+                f"attn_backend={cfg.default!r} is not supported by any tower on this CustomTextCLIP model."
+            )
 
     def no_weight_decay(self):
         # for timm optimizers, 1d params like logit_scale, logit_bias, ln/bn scale, biases are excluded by default

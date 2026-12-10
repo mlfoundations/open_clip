@@ -419,27 +419,27 @@ def _apply_attn_backend_overrides(
             applied = True
     else:
         if (
-                cfg.vision is None
-                and isinstance(vision_cfg, dict)
-                and vision_cfg.get('timm_model_name')
-                and _timm_model_supports_attn_backend(
-                    vision_cfg['timm_model_name'],
-                    vision_cfg.get('timm_model_kwargs'),
-                    backend=cfg.default,
-                    drop_path=vision_cfg.get('timm_drop_path'),
-                )
+            cfg.vision is None
+            and isinstance(vision_cfg, dict)
+            and vision_cfg.get('timm_model_name')
+            and _timm_model_supports_attn_backend(
+                vision_cfg['timm_model_name'],
+                vision_cfg.get('timm_model_kwargs'),
+                backend=cfg.default,
+                drop_path=vision_cfg.get('timm_drop_path'),
+            )
         ):
             vision_cfg['attn_backend'] = cfg.default
             applied = True
         if (
-                cfg.audio is None
-                and isinstance(audio_cfg, dict)
-                and str(audio_cfg.get('model_type', '')).lower() == 'naflexvit'
-                and _timm_model_supports_attn_backend(
-                    'naflexvit',
-                    audio_cfg.get('naflexvit_cfg'),
-                    backend=cfg.default,
-                )
+            cfg.audio is None
+            and isinstance(audio_cfg, dict)
+            and str(audio_cfg.get('model_type', '')).lower() == 'naflexvit'
+            and _timm_model_supports_attn_backend(
+                'naflexvit',
+                audio_cfg.get('naflexvit_cfg'),
+                backend=cfg.default,
+            )
         ):
             audio_cfg['attn_backend'] = cfg.default
             applied = True
@@ -455,9 +455,9 @@ def _apply_attn_backend_overrides(
                 applied = True
 
     if (
-            not applied
-            and resolved_default in ('varlen', 'flex')
-            and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
+        not applied
+        and resolved_default in ('varlen', 'flex')
+        and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
     ):
         raise ValueError(
             f"attn_backend={cfg.default!r} has no supported tower or decoder on this {family.value} model."
@@ -1312,8 +1312,11 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
 
     options = {} if task_cls in (GenLipTask, GenLapTask) else dict(rank=args.rank, world_size=args.world_size)
     if task_cls in (CLIPTask, CLAPTask, DistillCLIPTask, CoCaTask):
-        options.update(local_loss=args.local_loss, gather_with_grad=args.gather_with_grad,
-                       cache_labels=_use_loss_label_cache(args))
+        options.update(
+            local_loss=args.local_loss,
+            gather_with_grad=args.gather_with_grad,
+            cache_labels=_use_loss_label_cache(args),
+        )
     if task_cls in (CoCaTask, GenLipTask, GenLapTask):
         options.update(
             caption_z_loss_weight=getattr(args, 'caption_z_loss_weight', 0.0),
@@ -1329,8 +1332,12 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
     elif task_cls is SigLIPTask:
         options.update(dist_impl=args.loss_dist_impl, chunk_size=getattr(args, 'siglip_chunk_size', 0))
     elif task_cls is CLAPTask and args.siglip:
-        options['loss'] = SigLipLoss(rank=args.rank, world_size=args.world_size, dist_impl=args.loss_dist_impl,
-                                     chunk_size=getattr(args, 'siglip_chunk_size', 0))
+        options['loss'] = SigLipLoss(
+            rank=args.rank,
+            world_size=args.world_size,
+            dist_impl=args.loss_dist_impl,
+            chunk_size=getattr(args, 'siglip_chunk_size', 0),
+        )
     task = (task_cls(model, dist_model, **options) if task_cls is DistillCLIPTask
             else task_cls(model, **options))
     if naflex_data_config is not None:
