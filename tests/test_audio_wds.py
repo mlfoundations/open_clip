@@ -89,7 +89,7 @@ def _base_args(shard, num_samples=12, batch_size=4):
     "builder", [partial(get_wds_audio_dataset, model_traits=CLAP_TRAITS), get_wds_audio_dataset_legacy],
     ids=["current", "legacy"],
 )
-@pytest.mark.parametrize("audio_ext,expected", [("wav", 1), ("wav;flac", 2)])
+@pytest.mark.parametrize("audio_ext,expected", [("wav", 1), ("wav;flac", 2), ("wav; flac;", 2)])
 def test_eval_skips_unselected_audio_members(tmp_path, builder, audio_ext, expected):
     shard = tmp_path / "mixed.tar"
     with tarfile.open(shard, "w") as tar:
