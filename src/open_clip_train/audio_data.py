@@ -48,9 +48,9 @@ def _audio_loader_kwargs(args):
     return {}
 
 
-def filter_no_caption_or_no_audio(sample):
+def filter_no_caption_or_no_audio(sample, audio_keys=("wav", "flac", "mp3", "ogg")):
     has_caption = "txt" in sample or "json" in sample or "cls" in sample
-    has_audio = "wav" in sample or "flac" in sample or "mp3" in sample or "ogg" in sample
+    has_audio = any(key in sample for key in audio_keys)
     return has_caption and has_audio
 
 
@@ -159,7 +159,7 @@ def get_wds_audio_dataset(
         num_shards=num_shards,
     )
 
-    audio_ext = getattr(args, "audio_ext", "flac")
+    audio_keys = getattr(args, "audio_ext", "flac").split(";")
     # Shared filter/rename head (sample -> {audio: <raw bytes>, text: <raw caption member>}). Audio decode runs
     # later, after tokenize and the optional length bucketer: the bucketer pools `--bucket-pool` complete
     # samples per worker, so it must see raw compressed bytes -- pre-crop decoded waveforms are far larger
@@ -167,8 +167,8 @@ def get_wds_audio_dataset(
     # the decode-first assembly lives in legacy_data.py.
     pipeline.extend(
         [
-            wds.select(filter_no_caption_or_no_audio),
-            wds.rename(audio=audio_ext, text="json;txt;cls", keep=False),
+            wds.select(partial(filter_no_caption_or_no_audio, audio_keys=audio_keys)),
+            wds.rename(audio=audio_keys, text="json;txt;cls", keep=False),
         ]
     )
     decode_audio = wds.map_dict(audio=_decode_audio_bytes, handler=log_and_continue)
