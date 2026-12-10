@@ -15,7 +15,8 @@ from open_clip_train.optim import (
     make_wd_exclude,
     wd_param_groups,
 )
-from open_clip_train.scheduler import assign_learning_rate, cosine_lr, get_learning_rate
+from open_clip_train.params import parse_args
+from open_clip_train.scheduler import assign_learning_rate, const_lr, const_lr_cooldown, cosine_lr, get_learning_rate
 
 NATIVE_MODEL = "naflexclap_test"  # CLAP with a tiny native TextTransformer text tower (hermetic)
 
@@ -132,6 +133,78 @@ def test_assign_learning_rate_flat_without_lr_scale():
     optimizer = create_optimizer(model, _cfg(text_layer_decay=None))
     assign_learning_rate(optimizer, 1e-3)
     assert all(g["lr"] == pytest.approx(1e-3) for g in optimizer.param_groups)
+
+
+def _tiny_clip(custom_text=False):
+    from open_clip.model import CLIP, CLIPTextCfg, CLIPVisionCfg, CustomTextCLIP
+
+    model_cls = CustomTextCLIP if custom_text else CLIP
+    return model_cls(
+        embed_dim=16,
+        vision_cfg=CLIPVisionCfg(layers=2, width=32, head_width=16, image_size=16, patch_size=8),
+        text_cfg=CLIPTextCfg(context_length=4, vocab_size=32, width=32, heads=2, layers=2),
+    )
+
+
+@pytest.mark.parametrize("opt,custom_text", [("adamw", False), ("timm/adamw", True)])
+def test_tower_learning_rates_compose_with_layer_decay(opt, custom_text):
+    model = _tiny_clip(custom_text)
+    model.visual.class_embedding.requires_grad_(False)
+    args = parse_args(["--text-lr", "1e-4", "--image-lr", "2e-4"])
+    config = OptimizerCfg(
+        opt=opt, lr=3e-4, text_lr=args.text_lr, image_lr=args.image_lr,
+        text_layer_decay=0.5, image_layer_decay=0.5,
+    )
+    optimizer = create_optimizer(model, config)
+    groups = {id(p): g for g in optimizer.param_groups for p in g["params"]}
+    assert len(groups) == sum(len(g["params"]) for g in optimizer.param_groups)
+    assert set(groups) == {id(p) for p in model.parameters() if p.requires_grad}
+
+    text = model.text if custom_text else model
+    text_block = next(text.transformer.resblocks[0].parameters())
+    expected = (
+        (text.text_projection, 1e-4),
+        (text_block, 2.5e-5),
+        (model.visual.proj, 2e-4),
+        (model.logit_scale, 3e-4),
+    )
+    assert [groups[id(p)]["lr"] for p, _ in expected] == pytest.approx([lr for _, lr in expected])
+    scheduler = cosine_lr(optimizer, 3e-4, warmup_length=2, steps=6)
+    for step, factor in ((0, 0.5), (2, 1.0), (4, 0.5)):
+        scheduler(step)
+        assert [groups[id(p)]["lr"] for p, _ in expected] == pytest.approx([factor * lr for _, lr in expected])
+
+
+def test_tower_learning_rate_with_zero_global_base_and_tensor_cooldown():
+    model = _tiny_clip()
+    optimizer = create_optimizer(
+        model, OptimizerCfg(lr=0.0, text_lr=1e-4), device=torch.device("cpu"), tensorize=True,
+    )
+    groups = {id(p): g for g in optimizer.param_groups for p in g["params"]}
+    text_lr = groups[id(model.text_projection)]["lr"]
+    image_lr = groups[id(model.visual.proj)]["lr"]
+    const_lr(optimizer, 0.0, warmup_length=2, steps=8)(0)
+    assert text_lr.item() == pytest.approx(5e-5)
+    assert image_lr.item() == 0.0
+    scheduler = const_lr_cooldown(optimizer, 0.0, 2, 8, cooldown_steps=4, cooldown_end_lr=2e-5)
+    scheduler(6)
+    assert text_lr.item() == pytest.approx(6e-5)
+    assert image_lr.item() == pytest.approx(1e-5)
+    scheduler(8)
+    assert text_lr.item() == pytest.approx(2e-5)
+    assert image_lr.item() == pytest.approx(2e-5)
+
+
+def test_zero_tower_learning_rate_survives_optimizer_resume():
+    model = _tiny_clip()
+    config = OptimizerCfg(lr=1e-4, text_lr=0.0)
+    optimizer = create_optimizer(model, config)
+    resumed = create_optimizer(model, config)
+    resumed.load_state_dict(optimizer.state_dict())
+    const_lr(resumed, 1e-4, warmup_length=2, steps=8)(0)
+    groups = {id(p): g for g in resumed.param_groups for p in g["params"]}
+    assert groups[id(model.text_projection)]["lr"] == 0.0
+    assert groups[id(model.visual.proj)]["lr"] == pytest.approx(5e-5)
 
 
 # ---- HF text tower: pooler placement policy must be consistent across lock and decay ----
