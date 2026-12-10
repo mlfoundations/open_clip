@@ -18,6 +18,7 @@ from torch import nn
 from torch.nn import functional as F
 import numpy as np
 
+from .attention import AttnBackendArg, parse_attn_backend_cfg, resolve_attn_backend
 from .model_traits import MAMMUT_TRAITS
 from .coca_model import MultimodalCfg, MultimodalGenerationMixin
 from .loss import fused_caption_loss
@@ -72,6 +73,7 @@ def _build_multimodal_decoder_tower(
         eos_id=multimodal_cfg.eos_id,
         act_layer=act_layer,
         norm_layer=norm_layer,
+        cross_attn_backend=multimodal_cfg.cross_attn_backend,
     )
     # per-batch padded text contract, read by the data pipeline via model traits (see _build_text_tower)
     decoder.variable_text = bool(multimodal_cfg.variable_text)
@@ -147,6 +149,64 @@ class MaMMUT(MultimodalGenerationMixin, nn.Module):
     def set_grad_checkpointing(self, enable: bool = True, impl: str = 'inline'):
         self.visual.set_grad_checkpointing(enable, impl=impl)
         self.text.set_grad_checkpointing(enable, impl=impl)
+
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        cfg = parse_attn_backend_cfg(backend)
+        if cfg is None:
+            return
+        if cfg.audio is not None:
+            raise ValueError("attn_backend['audio'] is not supported by MaMMUT.")
+
+        applied = False
+        if cfg.vision is not None:
+            if hasattr(self.visual, 'set_attn_backend'):
+                self.visual.set_attn_backend(cfg.vision)
+                applied = True
+            else:
+                raise ValueError(
+                    f"attn_backend['vision']={cfg.vision!r} is not supported by {type(self.visual).__name__}."
+                )
+        elif cfg.default is not None:
+            supports_v = (
+                self.visual.supports_attn_backend(cfg.default)
+                if hasattr(self.visual, 'supports_attn_backend')
+                else hasattr(self.visual, 'set_attn_backend')
+            )
+            if supports_v:
+                self.visual.set_attn_backend(cfg.default)
+                applied = True
+
+        if cfg.self is not None:
+            if hasattr(self.text, 'set_attn_backend'):
+                self.text.set_attn_backend(cfg.self)
+                applied = True
+            else:
+                raise ValueError(
+                    f"attn_backend['self']={cfg.self!r} is not supported by {type(self.text).__name__}."
+                )
+        elif cfg.default is not None and hasattr(self.text, 'set_attn_backend'):
+            self.text.set_attn_backend(cfg.default)
+            applied = True
+
+        if cfg.cross is not None:
+            if hasattr(self.text, 'set_cross_attn_backend'):
+                self.text.set_cross_attn_backend(cfg.cross)
+                applied = True
+            else:
+                raise ValueError(
+                    f"attn_backend['cross']={cfg.cross!r} is not supported by {type(self.text).__name__}."
+                )
+        elif cfg.default is not None and hasattr(self.text, 'set_cross_attn_backend'):
+            self.text.set_cross_attn_backend(cfg.default)
+            applied = True
+
+        if (
+                not applied
+                and cfg.default is not None
+                and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
+                and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
+        ):
+            raise ValueError(f"attn_backend={cfg.default!r} is not supported by any tower/decoder on this MaMMUT model.")
 
     def no_weight_decay(self):
         # for timm optimizers, 1d params like logit_scale, logit_bias, ln/bn scale, biases are excluded by default

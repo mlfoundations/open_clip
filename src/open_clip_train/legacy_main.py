@@ -197,6 +197,11 @@ def main(args):
     if args.siglip:
         model_kwargs['init_logit_scale'] = np.log(10)  # different from CLIP
         model_kwargs['init_logit_bias'] = -10
+    attn_backend = (
+        {'default': args.attn_backend, **args.attn_backend_cfg}
+        if args.attn_backend_cfg
+        else args.attn_backend
+    )
     model, preprocess_train, preprocess_val = create_model_and_transforms(
         args.model,
         args.pretrained,
@@ -217,6 +222,7 @@ def main(args):
         pretrained_image=args.pretrained_image,
         output_dict=True,
         cache_dir=args.cache_dir,
+        attn_backend=attn_backend,
         **model_kwargs,
     )
     if hasattr(model, 'audio') or hasattr(model, 'audio_cfg'):
