@@ -1,6 +1,4 @@
 import logging
-
-_logger = logging.getLogger(__name__)
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import torch
@@ -13,6 +11,9 @@ if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed._composable.fsdp import MixedPrecisionPolicy, CPUOffloadPolicy
     from open_clip.naflex_config import NaFlexDataConfig
+
+
+_logger = logging.getLogger(__name__)
 
 
 def get_model_from_task(task_or_model: nn.Module) -> nn.Module:
@@ -58,8 +59,8 @@ class TrainingTask(nn.Module):
         self._dtype = dtype
         self._verbose = verbose
         self._fsdp_enabled = False
-        # When True, state dicts squeeze [1] scalars back to 0-D for checkpoint
-        # compatibility with non-FSDP models (e.g. logit_scale, logit_bias).
+        self._fsdp_reshaped_scalar_keys: set[str] = set()
+        # Restore the original shapes of FSDP-reshaped scalars in checkpoints.
         self.normalize_checkpoint_scalars = True
         self._compiled_training_forward = None
         self._compiled_eval_forward = None
@@ -286,12 +287,10 @@ class TrainingTask(nn.Module):
         if offload_policy is not None:
             fsdp_kwargs['offload_policy'] = offload_policy
 
-        # Reshape any 0-D (scalar) params to 1-D so FSDP2 can shard them.
-        # This affects logit_scale (always present) and logit_bias (SigLIP only).
-        # Both are accessed via .exp() or multiplication, which broadcast
-        # identically on [1] tensors.
+        # Give FSDP2 a dimension to shard and remember every key for shared scalars.
         model = unwrap_model(self.trainable_module)
-        for name, param in list(model.named_parameters()):
+        reshaped_params = {}
+        for name, param in list(model.named_parameters(remove_duplicate=False)):
             if param.ndim == 0:
                 parts = name.rsplit('.', 1)
                 if len(parts) == 2:
@@ -300,9 +299,14 @@ class TrainingTask(nn.Module):
                 else:
                     parent = model
                     attr_name = parts[0]
-                setattr(parent, attr_name, nn.Parameter(
-                    param.data.unsqueeze(0), requires_grad=param.requires_grad,
-                ))
+                reshaped = reshaped_params.get(param)
+                if reshaped is None:
+                    reshaped = nn.Parameter(
+                        param.detach().unsqueeze(0), requires_grad=param.requires_grad
+                    )
+                    reshaped_params[param] = reshaped
+                setattr(parent, attr_name, reshaped)
+                self._fsdp_reshaped_scalar_keys.add(self._strip_compiled_key(name))
                 if self._verbose:
                     _logger.info(f'FSDP2: reshaped 0-D param {name!r} to [1]')
 
@@ -367,44 +371,49 @@ class TrainingTask(nn.Module):
         return self
 
     @staticmethod
-    def _normalize_scalar_params(sd: dict) -> dict:
+    def _normalize_scalar_params(sd: dict, keys: Optional[set[str]] = None) -> dict:
         """Squeeze [1] tensors back to 0-D scalars for checkpoint compatibility.
 
-        FSDP2 requires 1-D params but standard checkpoints store logit_scale
-        and logit_bias as 0-D scalars. This normalizes the state dict so saved
-        checkpoints are loadable by non-FSDP models without reconciliation.
+        When keys is None, normalize all [1] tensors as in the original helper.
         """
         for key, val in sd.items():
-            if val.ndim == 1 and val.shape[0] == 1:
+            if (keys is None or key in keys) and val.shape == (1,):
                 sd[key] = val.squeeze(0)
         return sd
 
     @staticmethod
-    def _strip_compiled_keys(sd: dict) -> dict:
+    def _strip_compiled_key(key: str) -> str:
+        return key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+
+    @classmethod
+    def _strip_compiled_keys(cls, sd: dict) -> dict:
         """Remove ``_orig_mod.`` segments that torch.compile wrappers insert into state_dict keys.
 
         Handles both the root prefix (compile strategy 'model') and nested per-block segments
         (strategy 'blocks', e.g. ``text.blocks.9._orig_mod.norm1.weight``) so saved checkpoints
         are always clean and portable across compile strategies.
         """
-        return {k.replace('._orig_mod.', '.').removeprefix('_orig_mod.'): v for k, v in sd.items()}
+        return {cls._strip_compiled_key(k): v for k, v in sd.items()}
+
+    def _fsdp_state_dict(self) -> dict:
+        from torch.distributed.checkpoint.state_dict import (
+            get_model_state_dict,
+            StateDictOptions,
+        )
+
+        # Gather full tensors on CPU to avoid GPU OOM.
+        options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+        sd = self._strip_compiled_keys(
+            get_model_state_dict(unwrap_model(self.trainable_module), options=options)
+        )
+        if self.normalize_checkpoint_scalars:
+            self._normalize_scalar_params(sd, self._fsdp_reshaped_scalar_keys)
+        return sd
 
     def state_dict(self, *args, **kwargs) -> dict:
         """Return state dict with both main and EMA weights."""
         if self._fsdp_enabled:
-            from torch.distributed.checkpoint.state_dict import (
-                get_model_state_dict,
-                StateDictOptions,
-            )
-            # full_state_dict=True gathers shards into full tensors
-            # cpu_offload=True to avoid GPU OOM during gather
-            options = StateDictOptions(full_state_dict=True, cpu_offload=True)
-            model_sd = get_model_state_dict(
-                unwrap_model(self.trainable_module), options=options,
-            )
-            if self.normalize_checkpoint_scalars:
-                model_sd = self._normalize_scalar_params(model_sd)
-            sd = {'state_dict': self._strip_compiled_keys(model_sd)}
+            sd = {'state_dict': self._fsdp_state_dict()}
         else:
             sd = {'state_dict': self._strip_compiled_keys(
                 unwrap_model(self.trainable_module).state_dict())}
@@ -413,18 +422,17 @@ class TrainingTask(nn.Module):
                 self.trainable_module_ema.module.state_dict())
         return sd
 
-    @staticmethod
-    def _reconcile_state_dict_shapes(
-            model: nn.Module,
-            sd: dict,
-    ) -> dict:
+    @classmethod
+    def _reconcile_state_dict_shapes(cls, model: nn.Module, sd: dict) -> dict:
         """Reconcile 0-D vs 1-D tensor shapes between checkpoint and model.
 
         When crossing the FSDP/non-FSDP boundary, logit_scale and logit_bias
         may differ in shape (0-D scalar vs 1-D [1]). This reshapes checkpoint
-        tensors to match the model's current parameter shapes.
+        tensors with canonical keys to match the model's current parameter shapes.
         """
-        model_sd = {k: p for k, p in model.named_parameters()}
+        model_sd = cls._strip_compiled_keys(
+            dict(model.named_parameters(remove_duplicate=False))
+        )
         for key, val in sd.items():
             if key in model_sd:
                 param = model_sd[key]
@@ -438,16 +446,7 @@ class TrainingTask(nn.Module):
         """Load state dict for both main and EMA weights."""
         if 'state_dict' in state_dict:
             model = unwrap_model(self.trainable_module)
-            # normalize away compile-wrapper segments from the incoming checkpoint, then remap
-            # clean names onto the live model's keys when its blocks are compiled in place
             sd = self._strip_compiled_keys(state_dict['state_dict'])
-            model_keys = list(model.state_dict().keys())
-            if any('_orig_mod' in k for k in model_keys):
-                clean_to_model = {
-                    k.replace('._orig_mod.', '.').removeprefix('_orig_mod.'): k for k in model_keys
-                }
-                # unmapped (unexpected) keys keep their name so strict-mode reporting is unchanged
-                sd = {clean_to_model.get(k, k): v for k, v in sd.items()}
             sd = self._reconcile_state_dict_shapes(model, sd)
             if self._fsdp_enabled:
                 from torch.distributed.checkpoint.state_dict import (
@@ -455,8 +454,14 @@ class TrainingTask(nn.Module):
                     StateDictOptions,
                 )
                 options = StateDictOptions(full_state_dict=True, cpu_offload=True, strict=strict)
+                # DCP expects canonical keys and maps them onto the compiled blocks.
                 set_model_state_dict(model, sd, options=options)
             else:
+                # nn.Module.load_state_dict expects the live model's keys.
+                model_keys = model.state_dict().keys()
+                if any("_orig_mod" in k for k in model_keys):
+                    clean_to_model = {self._strip_compiled_key(k): k for k in model_keys}
+                    sd = {clean_to_model.get(k, k): v for k, v in sd.items()}
                 model.load_state_dict(sd, strict=strict)
         if 'state_dict_ema' in state_dict and self.trainable_module_ema is not None:
             self.trainable_module_ema.module.load_state_dict(
@@ -468,17 +473,7 @@ class TrainingTask(nn.Module):
         if self.trainable_module_ema is not None:
             return self.trainable_module_ema.module.state_dict()
         if self._fsdp_enabled:
-            from torch.distributed.checkpoint.state_dict import (
-                get_model_state_dict,
-                StateDictOptions,
-            )
-            options = StateDictOptions(full_state_dict=True, cpu_offload=True)
-            sd = get_model_state_dict(
-                unwrap_model(self.trainable_module), options=options,
-            )
-            if self.normalize_checkpoint_scalars:
-                sd = self._normalize_scalar_params(sd)
-            return sd
+            return self._fsdp_state_dict()
         return unwrap_model(self.trainable_module).state_dict()
 
     @staticmethod
