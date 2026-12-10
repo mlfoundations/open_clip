@@ -46,8 +46,10 @@ def create_dummy_audio(audio_cfg, batch_size=1, device=None, dtype=None):
         coord = torch.zeros(batch_size, n, 2, dtype=torch.long, device=device)
         coord[..., 1] = torch.arange(n, device=device)
         return {
-            "patches": torch.zeros(batch_size, n, audio_cfg.in_chans * audio_cfg.patch_freq * audio_cfg.patch_time,
-                                   device=device, dtype=dtype),
+            "patches": torch.zeros(
+                batch_size, n, audio_cfg.in_chans * audio_cfg.patch_freq * audio_cfg.patch_time,
+                device=device, dtype=dtype,
+            ),
             "patch_coord": coord,
             "patch_valid": torch.ones(batch_size, n, dtype=torch.bool, device=device),
         }

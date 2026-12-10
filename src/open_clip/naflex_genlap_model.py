@@ -248,10 +248,13 @@ class NaFlexGenLap(nn.Module):
             # the first caption token is then predicted from the last *valid* audio token, not a padding slot.
             caption_loss_ce, caption_loss_z = packed_caption_loss(
                 self,
-                self.audio_embed(audio['patches'], audio['patch_coord'], audio['patch_valid']), audio['patch_valid'],
-                build_audio_position_ids(audio['patch_coord'], audio['patch_valid'], text_valid,
-                                         rope_1d=self.rope_1d),
-                text, text_valid,
+                self.audio_embed(audio['patches'], audio['patch_coord'], audio['patch_valid']),
+                audio['patch_valid'],
+                build_audio_position_ids(
+                    audio['patch_coord'], audio['patch_valid'], text_valid, rope_1d=self.rope_1d,
+                ),
+                text,
+                text_valid,
                 z_loss=caption_z_loss,
                 compute_dtype=caption_loss_compute_dtype,
                 chunk_size=caption_loss_chunk_size,

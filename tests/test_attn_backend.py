@@ -57,8 +57,15 @@ def _needs_backend(backend: str):
         pytest.skip('varlen_attn requires CUDA and PyTorch >= 2.11')
 
 
-def _make_naflex_image(batch_size: int = 2, max_patches: int = 32, patch_size: int = 16, in_chans: int = 3,
-                       valid_lens=(32, 19), device=_DEV, dtype=torch.float32):
+def _make_naflex_image(
+        batch_size: int = 2,
+        max_patches: int = 32,
+        patch_size: int = 16,
+        in_chans: int = 3,
+        valid_lens=(32, 19),
+        device=_DEV,
+        dtype=torch.float32,
+):
     torch.manual_seed(0)
     patch_dim = patch_size * patch_size * in_chans
     patches = torch.randn(batch_size, max_patches, patch_dim, device=device, dtype=dtype)
@@ -72,8 +79,14 @@ def _make_naflex_image(batch_size: int = 2, max_patches: int = 32, patch_size: i
     return {'patches': patches, 'patch_coord': coord, 'patch_valid': valid}
 
 
-def _make_naflex_audio(batch_size: int = 2, max_patches: int = 32, patch_dim: int = 64 * 4,
-                       valid_lens=(32, 17), device=_DEV, dtype=torch.float32):
+def _make_naflex_audio(
+        batch_size: int = 2,
+        max_patches: int = 32,
+        patch_dim: int = 64 * 4,
+        valid_lens=(32, 17),
+        device=_DEV,
+        dtype=torch.float32,
+):
     torch.manual_seed(1)
     patches = torch.randn(batch_size, max_patches, patch_dim, device=device, dtype=dtype)
     coord = torch.zeros(batch_size, max_patches, 2, device=device, dtype=torch.long)
