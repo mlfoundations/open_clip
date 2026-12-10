@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch import nn
 from functools import partial
 
+from .attention import AttnBackendArg, parse_attn_backend_cfg, resolve_attn_backend
 from .model_traits import CLIP_TRAITS
 from .hf_model import HFTextEncoder
 from .modified_resnet import ModifiedResNet
@@ -79,6 +80,8 @@ class CLIPVisionCfg:
     # state-dict compatible; declare it in the config of a model trained with variable patch sizes so plain
     # loading works, or override at creation with `force_naflex_patch_interp`.
     naflex_patch_interp: bool = False
+    # Attention backend for timm towers ('auto', 'eager', 'sdpa', 'varlen', 'flex'); forwarded to timm.create_model().
+    attn_backend: Optional[str] = None
 
 
 @dataclass
@@ -161,6 +164,8 @@ class CLIPTextCfg:
     # Gate-bias override (gated attention only): None inherits attention_bias; True/False force it on/off. Lets the
     # mostly-open gate init (sigmoid(1)~=0.73) survive attention_bias=False -- the one bias worth keeping there.
     gate_bias: Optional[bool] = None
+    # Attention backend for ModernTextTransformer ('auto', 'eager', 'sdpa', 'varlen', 'flex').
+    attn_backend: Optional[str] = None
 
     # HuggingFace specific text tower config
     hf_model_name: Optional[str] = None
@@ -228,6 +233,7 @@ def _build_vision_tower(
             image_size=vision_cfg.image_size,
             model_kwargs=timm_model_kwargs or None,
             output_tokens=vision_cfg.output_tokens,
+            attn_backend=vision_cfg.attn_backend,
         )
     elif vision_cfg.naflex_patch_interp:
         raise ValueError(
@@ -235,6 +241,10 @@ def _build_vision_tower(
             "compatible native ViT tower."
         )
     elif isinstance(vision_cfg.layers, (tuple, list)):
+        if vision_cfg.attn_backend is not None and resolve_attn_backend(vision_cfg.attn_backend) in ('varlen', 'flex'):
+            raise ValueError(
+                f"attn_backend={vision_cfg.attn_backend!r} is not supported for ModifiedResNet vision towers."
+            )
         vision_heads = vision_cfg.width * 32 // vision_cfg.head_width
         visual = ModifiedResNet(
             layers=vision_cfg.layers,
@@ -244,6 +254,11 @@ def _build_vision_tower(
             width=vision_cfg.width,
         )
     else:
+        if vision_cfg.attn_backend is not None and resolve_attn_backend(vision_cfg.attn_backend) in ('varlen', 'flex'):
+            raise ValueError(
+                f"attn_backend={vision_cfg.attn_backend!r} requires a timm vision tower "
+                "(use force_naflex_vision to convert a native ViT to NaFlexVit)."
+            )
         vision_heads = vision_cfg.width // vision_cfg.head_width
         norm_layer = LayerNormFp32 if cast_dtype in (torch.float16, torch.bfloat16) else LayerNorm
         if vision_cfg.norm_kwargs:
@@ -473,6 +488,46 @@ class CLIP(nn.Module):
         self.visual.set_grad_checkpointing(enable, impl=impl)
         self.transformer.set_grad_checkpointing(enable, impl=impl)
 
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        cfg = parse_attn_backend_cfg(backend)
+        if cfg is None:
+            return
+        if cfg.audio is not None:
+            raise ValueError("attn_backend['audio'] is not supported by CLIP.")
+        if cfg.cross is not None:
+            raise ValueError("attn_backend['cross'] is not supported by CLIP.")
+        if cfg.self is not None and resolve_attn_backend(cfg.self) in ('varlen', 'flex'):
+            raise ValueError(f"attn_backend['self']={cfg.self!r} is not supported by CLIP text tower.")
+
+        applied = False
+        if cfg.vision is not None:
+            if hasattr(self.visual, 'set_attn_backend'):
+                self.visual.set_attn_backend(cfg.vision)
+                applied = True
+            elif resolve_attn_backend(cfg.vision) in ('varlen', 'flex'):
+                raise ValueError(
+                    f"attn_backend['vision']={cfg.vision!r} is not supported by {type(self.visual).__name__}."
+                )
+        elif cfg.default is not None:
+            supports_v = (
+                self.visual.supports_attn_backend(cfg.default)
+                if hasattr(self.visual, 'supports_attn_backend')
+                else hasattr(self.visual, 'set_attn_backend')
+            )
+            if supports_v:
+                self.visual.set_attn_backend(cfg.default)
+                applied = True
+
+        if (
+                not applied
+                and cfg.default is not None
+                and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
+                and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
+        ):
+            raise ValueError(
+                f"attn_backend={cfg.default!r} is not supported by vision tower {type(self.visual).__name__}."
+            )
+
     def no_weight_decay(self):
         # for timm optimizers, 1d params like logit_scale, logit_bias, ln/bn scale, biases are excluded by default
         no_wd = {'positional_embedding'}
@@ -650,6 +705,54 @@ class CustomTextCLIP(nn.Module):
     def set_grad_checkpointing(self, enable: bool = True, impl: str = 'inline'):
         self.visual.set_grad_checkpointing(enable, impl=impl)
         self.text.set_grad_checkpointing(enable, impl=impl)
+
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        cfg = parse_attn_backend_cfg(backend)
+        if cfg is None:
+            return
+        if cfg.audio is not None:
+            raise ValueError("attn_backend['audio'] is not supported by CustomTextCLIP.")
+        if cfg.cross is not None:
+            raise ValueError("attn_backend['cross'] is not supported by CustomTextCLIP.")
+
+        applied = False
+        if cfg.vision is not None:
+            if hasattr(self.visual, 'set_attn_backend'):
+                self.visual.set_attn_backend(cfg.vision)
+                applied = True
+            else:
+                raise ValueError(
+                    f"attn_backend['vision']={cfg.vision!r} is not supported by {type(self.visual).__name__}."
+                )
+        elif cfg.default is not None:
+            supports_v = (
+                self.visual.supports_attn_backend(cfg.default)
+                if hasattr(self.visual, 'supports_attn_backend')
+                else hasattr(self.visual, 'set_attn_backend')
+            )
+            if supports_v:
+                self.visual.set_attn_backend(cfg.default)
+                applied = True
+
+        if cfg.self is not None:
+            if hasattr(self.text, 'set_attn_backend'):
+                self.text.set_attn_backend(cfg.self)
+                applied = True
+            else:
+                raise ValueError(
+                    f"attn_backend['self']={cfg.self!r} is not supported by {type(self.text).__name__}."
+                )
+        elif cfg.default is not None and hasattr(self.text, 'set_attn_backend'):
+            self.text.set_attn_backend(cfg.default)
+            applied = True
+
+        if (
+                not applied
+                and cfg.default is not None
+                and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
+                and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
+        ):
+            raise ValueError(f"attn_backend={cfg.default!r} is not supported by any tower on this CustomTextCLIP model.")
 
     def no_weight_decay(self):
         # for timm optimizers, 1d params like logit_scale, logit_bias, ln/bn scale, biases are excluded by default

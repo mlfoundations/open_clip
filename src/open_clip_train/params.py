@@ -513,6 +513,23 @@ def parse_args(args):
         help="Force use of CustomTextCLIP model (separate text-tower).",
     )
     parser.add_argument(
+        "--attn-backend",
+        type=str,
+        default=None,
+        choices=["auto", "eager", "sdpa", "varlen", "flex"],
+        help="Global attention backend override for all supported towers/decoders (overridden by --attn-backend-cfg). "
+             "Note: on causal ModernText towers, 'varlen' packs valid tokens while 'flex' uses the fused causal SDPA "
+             "fast path ('flex' applies to bidirectional ModernText, prefix-LM, cross-attention, and timm towers).",
+    )
+    parser.add_argument(
+        "--attn-backend-cfg",
+        nargs="*",
+        default={},
+        action=ParseKwargs,
+        help="Per-role attention backend overrides as key=value pairs (e.g. vision=sdpa self=varlen cross=flex; "
+             "keys: default, vision, audio, self, cross).",
+    )
+    parser.add_argument(
         "--torchcompile",
         default=False,
         action='store_true',

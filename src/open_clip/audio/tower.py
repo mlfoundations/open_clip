@@ -1,12 +1,13 @@
 import logging
 import pickle
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..attention import resolve_attn_backend
 from .config import CLIPAudioCfg
 
 _logger = logging.getLogger(__name__)
@@ -79,6 +80,14 @@ class AudioTower(nn.Module):
         else:
             raise ValueError(f"Unsupported audio model type: {audio_cfg.model_type}")
 
+        if audio_cfg.attn_backend is not None and audio_cfg.model_type.lower() != "naflexvit":
+            resolved = resolve_attn_backend(audio_cfg.attn_backend)
+            if resolved in ("varlen", "flex"):
+                raise ValueError(
+                    f"attn_backend={resolved!r} is only supported for NaFlexVit audio encoders "
+                    f"(got model_type={audio_cfg.model_type!r})."
+                )
+
         act_layer = nn.ReLU() if audio_cfg.proj_act == "relu" else nn.GELU()
         self.proj = nn.Sequential(
             nn.Linear(audio_width, embed_dim),
@@ -94,6 +103,21 @@ class AudioTower(nn.Module):
         for module in self.encoder.modules():
             if hasattr(module, "use_checkpoint"):
                 module.use_checkpoint = enable
+
+    def supports_attn_backend(self, backend: Optional[str]) -> bool:
+        if hasattr(self.encoder, "supports_attn_backend"):
+            return self.encoder.supports_attn_backend(backend)
+        return resolve_attn_backend(backend) in ("eager", "sdpa")
+
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        if hasattr(self.encoder, "set_attn_backend"):
+            self.encoder.set_attn_backend(backend)
+            return
+        resolved = resolve_attn_backend(backend)
+        if resolved in ("varlen", "flex"):
+            raise ValueError(
+                f"attn_backend={resolved!r} is not supported for audio encoder {type(self.encoder).__name__}."
+            )
 
     def no_weight_decay(self):
         no_wd = set()

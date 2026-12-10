@@ -8,6 +8,22 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .attention import (
+    CROSS_ATTN_BACKENDS,
+    CrossAttnMask,
+    VarlenMeta,
+    _varlen_supported_device_dtype,
+    build_flex_padding_mask,
+    build_varlen_meta,
+    cross_attention,
+    flex_supported,
+    pack_tokens,
+    prepare_cross_attn,
+    resolve_attn_backend,
+    self_attention,
+    unpack_tokens,
+    varlen_supported,
+)
 from .utils import to_2tuple, feature_take_indices
 from .pos_embed import get_2d_sincos_pos_embed
 # Foundational layer primitives now live in layers.py; re-exported here so existing
@@ -216,10 +232,12 @@ class Attention(nn.Module):
             v = F.linear(v_x, w_v, bias_v)
 
         q = q.reshape(N, -1, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.reshape(N, -1, self.num_heads, self.head_dim).transpose(1, 2)
-        v = v.reshape(N, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        k_n = N if k_x is None else k_x.shape[0]
+        v_n = N if v_x is None else v_x.shape[0]
+        k = k.reshape(k_n, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.reshape(v_n, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
-        if attn_mask is not None and attn_mask.ndim == 3:
+        if isinstance(attn_mask, torch.Tensor) and attn_mask.ndim == 3:
             # reshape (N*num_heads, L, L) -> (N, num_heads, L, L)
             attn_mask = attn_mask.reshape(N, self.num_heads, L, L)
 
@@ -227,18 +245,27 @@ class Attention(nn.Module):
             attn = F.normalize(q, dim=-1) @ F.normalize(k, dim=-1).transpose(-1, -2)
             logit_scale = torch.clamp(self.logit_scale, max=self.logit_scale_max).exp().to(attn.dtype)
             attn = attn * logit_scale
-            if attn_mask is not None:
-                if attn_mask.dtype == torch.bool:
-                    attn.masked_fill_(~attn_mask, float("-inf"))
+            mask_tensor = attn_mask.sdpa_mask() if isinstance(attn_mask, CrossAttnMask) else attn_mask
+            if mask_tensor is not None:
+                if mask_tensor.dtype == torch.bool:
+                    attn.masked_fill_(~mask_tensor, float("-inf"))
                 else:
-                    attn = attn + attn_mask.to(dtype=attn.dtype)
+                    attn = attn + mask_tensor.to(dtype=attn.dtype)
             attn = attn.softmax(dim=-1)
             attn = self.attn_drop(attn)
             x = attn @ v
         else:
             q = self.ln_q(q)
             k = self.ln_k(k)
-            if self.use_sdpa:
+            if isinstance(attn_mask, CrossAttnMask):
+                q, k = q.to(v.dtype), k.to(v.dtype)
+                x = cross_attention(
+                    q, k, v,
+                    mask=attn_mask,
+                    dropout_p=self.attn_drop.p if self.training else 0.,
+                    scale=self.scale,
+                )
+            elif self.use_sdpa:
                 x = F.scaled_dot_product_attention(
                     q, k, v,
                     attn_mask=attn_mask,
@@ -275,12 +302,20 @@ class AttentionalPooler(nn.Module):
             n_head: int = 8,
             n_queries: int = 256,
             norm_layer: Callable = LayerNorm,
+            attn_backend: Optional[str] = None,
     ):
         super().__init__()
         self.query = nn.Parameter(torch.randn(n_queries, d_model))
         self.attn = Attention(d_model, num_heads=n_head, kdim=context_dim, vdim=context_dim, qkv_bias=True)
         self.ln_q = norm_layer(d_model)
         self.ln_k = norm_layer(context_dim)
+        self.attn_backend = 'sdpa'
+        self.set_attn_backend(attn_backend)
+
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        self.attn_backend = resolved
+        self.attn.use_sdpa = resolved != 'eager'
 
     def forward(self, x: torch.Tensor, key_valid: Optional[torch.Tensor] = None):
         """key_valid: optional [B, L] bool/int validity (True/1 = real K/V token). Padded keys are
@@ -289,8 +324,7 @@ class AttentionalPooler(nn.Module):
         N = x.shape[0]
         x = self.ln_k(x)
         q = self.ln_q(self.query).to(x.dtype)
-        # [B, 1, 1, L] bool key mask, broadcast over heads/queries (incl. all-invalid-row guard)
-        attn_mask = context_attn_mask_from_valid(key_valid)
+        x, attn_mask = prepare_cross_attn(x, key_valid, self.attn_backend)
         out = self.attn(q.unsqueeze(0).expand(N, -1, -1), k_x=x, v_x=x, attn_mask=attn_mask)
         return out
 
@@ -337,7 +371,7 @@ class ResidualAttentionBlock(nn.Module):
     ):
         k_x = k_x if k_x is not None else q_x
         v_x = v_x if v_x is not None else q_x
-        if attn_mask is not None and attn_mask.dtype != torch.bool:
+        if isinstance(attn_mask, torch.Tensor) and attn_mask.dtype != torch.bool:
             # align additive (float) masks with compute dtype; bool masks pass through untouched
             # (SDPA and the manual masked_fill path both consume bool directly)
             attn_mask = attn_mask.to(q_x.dtype)
@@ -1023,6 +1057,7 @@ class ModernTextAttention(nn.Module):
             vr_first: bool = False,
             bias: bool = True,
             gate_bias: bool = True,
+            attn_backend: Optional[str] = None,
     ):
         super().__init__()
         if dim % heads:
@@ -1042,12 +1077,16 @@ class ModernTextAttention(nn.Module):
         self.value_residual = value_residual
         self.vr_lambda = nn.Parameter(torch.full((1,), 0.5)) if (value_residual and not vr_first) else None
         self.proj = nn.Linear(dim, dim, bias=bias)
+        self.attn_backend = resolve_attn_backend(attn_backend)
+
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        self.attn_backend = resolve_attn_backend(backend)
 
     def forward(
             self,
             x: torch.Tensor,
             rope_embed: Optional[torch.Tensor] = None,
-            attn_mask: Optional[torch.Tensor] = None,
+            attn_mask: Any = None,
             is_causal: bool = False,
             v_first: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -1065,9 +1104,13 @@ class ModernTextAttention(nn.Module):
         if rope_embed is not None:
             q = _apply_rope_1d(q, rope_embed)
             k = _apply_rope_1d(k, rope_embed)
-        # Causal mode passes is_causal (no mask tensor); bidirectional passes a [B, 1, 1, L] key-pad bias. SDPA
-        # forbids both at once, and the two are mutually exclusive here (see ModernTextTransformer._attn_inputs).
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
+        # Keep q/k aligned with v's compute dtype (under amp_bf16, qk-norm / RoPE can promote q, k to fp32
+        # while v stays bf16, which varlen_attn and flex_attention reject).
+        q, k = q.to(v.dtype), k.to(v.dtype)
+        # Causal mode passes is_causal (no mask tensor); bidirectional passes dense bias, VarlenMeta, or BlockMask.
+        out = self_attention(
+            q, k, v, attn_mask=attn_mask, backend=self.attn_backend, is_causal=is_causal,
+        )
         out = out.transpose(1, 2).reshape(b, l, c)
         if self.gate is not None:
             out = out * self.gate(x).sigmoid()
@@ -1078,9 +1121,8 @@ class ModernTextCrossAttention(nn.Module):
     """Cross-attention sublayer for the modern multimodal decoder: text queries over a token
     context (e.g. image tokens). No RoPE (text and context positions have no shared coordinate
     system) and no value residual (a self-attention stream concept). ``context_attn_mask``
-    (SDPA contract: bool True = attend, or float additive; broadcastable to
-    ``[B, H, L_text, L_ctx]``) masks context keys when the context carries padding
-    (e.g. NaFlex patch batches); ``None`` = dense context."""
+    accepts a ``CrossAttnMask`` (from ``prepare_cross_attn``: sdpa / varlen / flex / eager),
+    a dense bool/additive mask broadcastable to ``[B, H, L_text, L_ctx]``, or ``None``."""
 
     def __init__(
             self,
@@ -1091,6 +1133,7 @@ class ModernTextCrossAttention(nn.Module):
             gated: bool = False,
             bias: bool = True,
             gate_bias: bool = True,
+            attn_backend: Optional[str] = None,
     ):
         super().__init__()
         if dim % heads:
@@ -1106,20 +1149,25 @@ class ModernTextCrossAttention(nn.Module):
         # Output gate driven by the text input, like ModernTextAttention.
         self.gate = nn.Linear(dim, dim, bias=gate_bias) if gated else None
         self.proj = nn.Linear(dim, dim, bias=bias)
+        self.attn_backend = resolve_attn_backend(attn_backend, supported=CROSS_ATTN_BACKENDS)
+
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        self.attn_backend = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
 
     def forward(
             self,
             x: torch.Tensor,
             context: torch.Tensor,
-            context_attn_mask: Optional[torch.Tensor] = None,
+            context_attn_mask: Any = None,
     ) -> torch.Tensor:
         b, l, c = x.shape
-        n = context.shape[1]
+        kb, n = context.shape[:2]
         q = self.q(x).reshape(b, l, self.heads, self.head_dim).transpose(1, 2)
-        kv = self.kv(context).reshape(b, n, 2, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        kv = self.kv(context).reshape(kb, n, 2, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
         k, v = kv.unbind(0)
         q, k = self.q_norm(q), self.k_norm(k)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=context_attn_mask)
+        q, k = q.to(v.dtype), k.to(v.dtype)
+        out = cross_attention(q, k, v, mask=context_attn_mask, backend=self.attn_backend)
         out = out.transpose(1, 2).reshape(b, l, c)
         if self.gate is not None:
             out = out * self.gate(x).sigmoid()
@@ -1143,6 +1191,7 @@ class ModernTextBlock(nn.Module):
             attn_bias: bool = True,
             gate_bias: bool = True,
             mlp_bias: bool = True,
+            attn_backend: Optional[str] = None,
     ):
         super().__init__()
         if norm_placement not in ("pre", "sandwich"):
@@ -1159,6 +1208,7 @@ class ModernTextBlock(nn.Module):
             vr_first=vr_first,
             bias=attn_bias,
             gate_bias=gate_bias,
+            attn_backend=attn_backend,
         )
         # Sandwich placement (Gemma-2 style): an extra norm on each sublayer *output*, before LayerScale and
         # the residual add; widens the stable-LR range at the cost of two extra norms per block.
@@ -1225,6 +1275,8 @@ class ModernTextDecoderBlock(ModernTextBlock):
             gate_bias: bool = True,
             mlp_bias: bool = True,
             cross_attn: bool = False,
+            attn_backend: Optional[str] = None,
+            cross_attn_backend: Optional[str] = None,
     ):
         super().__init__(
             dim,
@@ -1241,6 +1293,7 @@ class ModernTextDecoderBlock(ModernTextBlock):
             attn_bias=attn_bias,
             gate_bias=gate_bias,
             mlp_bias=mlp_bias,
+            attn_backend=attn_backend,
         )
         if cross_attn:
             sandwich = norm_placement == "sandwich"
@@ -1253,6 +1306,7 @@ class ModernTextDecoderBlock(ModernTextBlock):
                 gated=attn_gated,
                 bias=attn_bias,
                 gate_bias=gate_bias,
+                attn_backend=cross_attn_backend,
             )
             self.norm_x_post = norm_layer(dim) if sandwich else nn.Identity()
             self.ls_x = LayerScale(dim, ls_init_value) if ls_init_value is not None else nn.Identity()
@@ -1531,6 +1585,7 @@ class ModernTextTransformer(nn.Module):
         # stays available with attention_bias off (see init_parameters).
         gate_bias_cfg = getattr(cfg, "gate_bias", None)
         gate_bias = attention_bias if gate_bias_cfg is None else bool(gate_bias_cfg)
+        self.attn_backend = resolve_attn_backend(getattr(cfg, "attn_backend", None))
         self.blocks = nn.ModuleList([
             ModernTextBlock(
                 cfg.width,
@@ -1547,6 +1602,7 @@ class ModernTextTransformer(nn.Module):
                 attn_bias=attention_bias,
                 gate_bias=gate_bias,
                 mlp_bias=mlp_bias,
+                attn_backend=self.attn_backend,
             )
             for i in range(cfg.layers)
         ])
@@ -1630,32 +1686,58 @@ class ModernTextTransformer(nn.Module):
             dtype: torch.dtype,
             num_prefix: int = 0,
             attention_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[bool, Optional[torch.Tensor], torch.Tensor]:
-        """Resolve SDPA attention inputs for this batch as ``(is_causal, attn_mask, valid)``.
+    ) -> Tuple[bool, Any, torch.Tensor]:
+        """Resolve attention inputs for this batch as ``(is_causal, attn_mask, valid)``.
 
-        The branch is on the static attention mode (no data-dependent control flow, so torch.compile
-        sees one graph per mode):
-
-        - ``"causal"``: ``is_causal=True`` with **no** mask tensor. Captions are right-padded (the collators fill
-          the tail with ``pad_id``), so under the causal constraint real tokens never attend to pad positions and
-          pad-position outputs are discarded at pooling -- masking pad keys is a no-op for the pooled output, and
-          dropping the ``[B, 1, L, L]`` mask removes the L^2 materialization (the dominant memory + compile cost).
-        - ``"bidirectional"``: a ``[B, 1, 1, L]`` additive key-pad bias (broadcast over the query axis); real
-          tokens here *can* see pads, so the mask is required.
-
-        ``num_prefix`` always-valid positions (register tokens) are prepended to the key axis of the bias;
-        the returned ``valid`` covers the text positions only (it drives pooling, which excludes registers).
+        - ``"causal"``: defaults to ``is_causal=True`` with no mask tensor (right-padded captions; fused
+          causal SDPA fast path, also used when ``attn_backend='flex'``). When ``attn_backend='varlen'``
+          on CUDA half precision and padding is distinguishable (``attention_mask`` given or distinct
+          ``pad_id != eos_id``), packs valid tokens and returns ``(True, VarlenMeta, valid)`` so projections,
+          attention, and MLPs skip padded positions.
+        - ``"bidirectional"``: dispatches by ``self.attn_backend`` (``'varlen'`` returns a ``VarlenMeta`` on
+          CUDA half precision, ``'flex'`` returns a ``BlockMask``, ``'sdpa'``/``'eager'`` build a ``[B, 1, 1, L]``
+          key-pad bias).
         """
         b, l = text.shape
         valid = self._valid_mask(text, attention_mask)
         if self.cfg.attention_mode == "causal":
+            # Only infer padding from token ids when the model has a reserved pad token (never for
+            # SimpleTokenizer's ambiguous id-0 fill, where 0 is also '!', unless attention_mask is passed).
+            has_reserved_pad = (
+                self.token_embedding.padding_idx is not None
+                and (
+                    self.variable_text
+                    or self.pad_id != 0
+                    or bool(getattr(self.cfg, 'tokenizer_type', ''))
+                    or bool(getattr(self.cfg, 'hf_tokenizer_name', None))
+                )
+            )
+            if (
+                    self.attn_backend == 'varlen'
+                    and (attention_mask is not None or has_reserved_pad)
+                    and _varlen_supported_device_dtype(text.device, dtype)
+            ):
+                key_valid = valid
+                if num_prefix:
+                    key_valid = torch.cat([valid.new_ones(b, num_prefix), valid], dim=1)
+                return True, build_varlen_meta(key_valid), valid
             return True, None, valid
         key_valid = valid
         if num_prefix:
             key_valid = torch.cat([valid.new_ones(b, num_prefix), valid], dim=1)
+        if self.attn_backend == 'varlen' and _varlen_supported_device_dtype(text.device, dtype):
+            return False, build_varlen_meta(key_valid), valid
+        if self.attn_backend == 'flex' and flex_supported(text):
+            return False, build_flex_padding_mask(valid, num_prefix_tokens=num_prefix), valid
         attn_mask = torch.zeros((b, 1, 1, l + num_prefix), device=text.device, dtype=dtype)
         attn_mask.masked_fill_(~key_valid[:, None, None, :], torch.finfo(dtype).min)
         return False, attn_mask, valid
+
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        resolved = resolve_attn_backend(backend)
+        self.attn_backend = resolved
+        for block in self.blocks:
+            block.attn.set_attn_backend(resolved)
 
     def get_cast_dtype(self) -> torch.dtype:
         return self.blocks[0].get_weight_dtype() if self.blocks else self.token_embedding.weight.dtype
@@ -1727,7 +1809,15 @@ class ModernTextTransformer(nn.Module):
         x = self.norm_pre(x)
         is_causal, attn_mask, valid = self._attn_inputs(
             text, x.dtype, num_prefix=self.num_reg, attention_mask=attention_mask)
+        varlen_meta = attn_mask if isinstance(attn_mask, VarlenMeta) else None
         rope_embed = self.rope(x.shape[1], x.device, x.dtype) if self.rope is not None else None
+        if varlen_meta is not None:
+            batch_size = x.shape[0]
+            x = pack_tokens(x, varlen_meta)
+            if rope_embed is not None:
+                rope_embed = pack_tokens(
+                    rope_embed.unsqueeze(0).expand(batch_size, -1, -1), varlen_meta,
+                ).squeeze(0)
         blocks = self.blocks if stop_index is None else self.blocks[:stop_index + 1]
         intermediates = []
         v_first = None
@@ -1740,6 +1830,9 @@ class ModernTextTransformer(nn.Module):
                 )
             if take_indices is not None and i in take_indices:
                 intermediates.append(x)
+        if varlen_meta is not None:
+            x = unpack_tokens(x, varlen_meta)
+            intermediates = [unpack_tokens(t, varlen_meta) for t in intermediates]
         return x, valid, intermediates
 
     def forward_intermediates(
@@ -2181,6 +2274,7 @@ class MultimodalTransformer(Transformer):
             act_layer: Type[nn.Module] = nn.GELU,
             norm_layer: Type[nn.Module] = LayerNorm,
             output_dim: int = 512,
+            cross_attn_backend: Optional[str] = None,
     ):
         super().__init__(
             width=width,
@@ -2206,6 +2300,8 @@ class MultimodalTransformer(Transformer):
             )
             for _ in range(layers)
         ])
+        self.cross_attn_backend = 'sdpa'
+        self.set_cross_attn_backend(cross_attn_backend)
 
         self.register_buffer('attn_mask', self.build_attention_mask(), persistent=False)
 
@@ -2257,7 +2353,7 @@ class MultimodalTransformer(Transformer):
         # Cross-attention K/V from context are constant per generation and
         # can be cached once.
         seq_len = text_embs.shape[1]
-        context_attn_mask = context_attn_mask_from_valid(context_valid)
+        context, context_attn_mask = prepare_cross_attn(context, context_valid, self.cross_attn_backend)
 
         for resblock, cross_attn in zip(self.resblocks, self.cross_attn):
             if self.grad_checkpointing:
@@ -2288,6 +2384,12 @@ class MultimodalTransformer(Transformer):
                 composable_checkpoint(cross_attn)
         else:
             self.grad_checkpointing = enable
+
+    def set_cross_attn_backend(self, backend: Optional[str] = None) -> None:
+        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        self.cross_attn_backend = resolved
+        for block in self.cross_attn:
+            block.attn.use_sdpa = resolved != 'eager'
 
 
 class MultimodalDecoder(nn.Module):
@@ -2327,6 +2429,7 @@ class MultimodalDecoder(nn.Module):
             eos_id: Optional[int] = None,
             act_layer: Type[nn.Module] = nn.GELU,
             norm_layer: Type[nn.Module] = LayerNorm,
+            cross_attn_backend: Optional[str] = None,
     ):
         super().__init__()
         assert pool_type in ('avg', 'avg_all')
@@ -2373,6 +2476,8 @@ class MultimodalDecoder(nn.Module):
             )
             for i in range(layers) if i % self.cross_step == 0
         ])
+        self.cross_attn_backend = 'sdpa'
+        self.set_cross_attn_backend(cross_attn_backend)
         self.ln_final = norm_layer(width)
         self.lm_head = nn.Parameter(torch.empty(width, vocab_size))
         if proj_type == 'none' or not output_dim:
@@ -2464,7 +2569,11 @@ class MultimodalDecoder(nn.Module):
             if self.use_pad_mask or self.pool_type == 'avg':
                 valid = self._valid_mask(text, text_valid)
             attn_mask = self._build_pad_mask(valid, x.dtype) if self.use_pad_mask else None
-        context_attn_mask = context_attn_mask_from_valid(context_valid)
+        context, context_attn_mask = (
+            prepare_cross_attn(context, context_valid, self.cross_attn_backend)
+            if mode == 'caption'
+            else (context, None)
+        )
 
         for idx, resblock in enumerate(self.resblocks):
             if self.grad_checkpointing and not torch.jit.is_scripting():
@@ -2506,6 +2615,12 @@ class MultimodalDecoder(nn.Module):
                 composable_checkpoint(cross_attn)
         else:
             self.grad_checkpointing = enable
+
+    def set_cross_attn_backend(self, backend: Optional[str] = None) -> None:
+        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        self.cross_attn_backend = resolved
+        for block in self.cross_attn:
+            block.attn.use_sdpa = resolved != 'eager'
 
 
 class ModernMultimodalDecoder(nn.Module):
@@ -2602,6 +2717,10 @@ class ModernMultimodalDecoder(nn.Module):
         mlp_bias = bool(getattr(cfg, "mlp_bias", None))
         gate_bias_cfg = getattr(cfg, "gate_bias", None)
         gate_bias = attention_bias if gate_bias_cfg is None else bool(gate_bias_cfg)
+        self.attn_backend = resolve_attn_backend(getattr(cfg, "attn_backend", None))
+        self.cross_attn_backend = resolve_attn_backend(
+            getattr(cfg, "cross_attn_backend", None), supported=CROSS_ATTN_BACKENDS,
+        )
         self.blocks = nn.ModuleList([
             ModernTextDecoderBlock(
                 cfg.width,
@@ -2619,6 +2738,8 @@ class ModernMultimodalDecoder(nn.Module):
                 gate_bias=gate_bias,
                 mlp_bias=mlp_bias,
                 cross_attn=(i % self.cross_step == 0),
+                attn_backend=self.attn_backend,
+                cross_attn_backend=self.cross_attn_backend,
             )
             for i in range(cfg.layers)
         ])
@@ -2729,17 +2850,32 @@ class ModernMultimodalDecoder(nn.Module):
         x = self.norm_pre(x)
 
         valid = None
+        varlen_meta = None
         if mode == 'caption':
             # right padding + causal masking keep pads out of real positions; skip the mask tensor
             is_causal, attn_mask = True, None
+            context, context_attn_mask = prepare_cross_attn(context, context_valid, self.cross_attn_backend)
         else:
             is_causal = False
             valid = self._valid_mask(text, text_valid)
-            attn_mask = torch.zeros((text.shape[0], 1, 1, text.shape[1]), device=text.device, dtype=x.dtype)
-            attn_mask.masked_fill_(~valid[:, None, None, :], torch.finfo(x.dtype).min)
-        context_attn_mask = context_attn_mask_from_valid(context_valid)
+            context_attn_mask = None
+            if self.attn_backend == 'varlen' and varlen_supported(x):
+                varlen_meta = build_varlen_meta(valid)
+                attn_mask = varlen_meta
+            elif self.attn_backend == 'flex' and flex_supported(x):
+                attn_mask = build_flex_padding_mask(valid)
+            else:
+                attn_mask = torch.zeros((text.shape[0], 1, 1, text.shape[1]), device=text.device, dtype=x.dtype)
+                attn_mask.masked_fill_(~valid[:, None, None, :], torch.finfo(x.dtype).min)
 
         rope_embed = self.rope(x.shape[1], x.device, x.dtype) if self.rope is not None else None
+        if varlen_meta is not None:
+            batch_size = x.shape[0]
+            x = pack_tokens(x, varlen_meta)
+            if rope_embed is not None:
+                rope_embed = pack_tokens(
+                    rope_embed.unsqueeze(0).expand(batch_size, -1, -1), varlen_meta,
+                ).squeeze(0)
         v_first = None
         for block in self.blocks:
             if self.grad_checkpointing and not torch.jit.is_scripting():
@@ -2751,6 +2887,8 @@ class ModernMultimodalDecoder(nn.Module):
                     x, rope_embed=rope_embed, attn_mask=attn_mask, is_causal=is_causal, v_first=v_first,
                     context=context, context_attn_mask=context_attn_mask,
                 )
+        if varlen_meta is not None:
+            x = unpack_tokens(x, varlen_meta)
 
         x = self.ln_final(x)
 
@@ -2772,6 +2910,19 @@ class ModernMultimodalDecoder(nn.Module):
                 composable_checkpoint(block)
         else:
             self.grad_checkpointing = enable
+
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        resolved = resolve_attn_backend(backend)
+        self.attn_backend = resolved
+        for block in self.blocks:
+            block.attn.set_attn_backend(resolved)
+
+    def set_cross_attn_backend(self, backend: Optional[str] = None) -> None:
+        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        self.cross_attn_backend = resolved
+        for block in self.blocks:
+            if block.xattn is not None:
+                block.xattn.set_attn_backend(resolved)
 
 
 class ModernMultimodalTransformer(nn.Module):
@@ -2829,6 +2980,10 @@ class ModernMultimodalTransformer(nn.Module):
         mlp_bias = bool(getattr(cfg, "mlp_bias", None))
         gate_bias_cfg = getattr(cfg, "gate_bias", None)
         gate_bias = attention_bias if gate_bias_cfg is None else bool(gate_bias_cfg)
+        self.attn_backend = resolve_attn_backend(getattr(cfg, "attn_backend", None))
+        self.cross_attn_backend = resolve_attn_backend(
+            getattr(cfg, "cross_attn_backend", None), supported=CROSS_ATTN_BACKENDS,
+        )
         self.blocks = nn.ModuleList([
             ModernTextDecoderBlock(
                 cfg.width,
@@ -2846,6 +3001,8 @@ class ModernMultimodalTransformer(nn.Module):
                 gate_bias=gate_bias,
                 mlp_bias=mlp_bias,
                 cross_attn=(i % self.cross_step == 0),
+                attn_backend=self.attn_backend,
+                cross_attn_backend=self.cross_attn_backend,
             )
             for i in range(cfg.layers)
         ])
@@ -2892,7 +3049,7 @@ class ModernMultimodalTransformer(nn.Module):
         # (context, text_embs) argument order matches MultimodalTransformer / the CoCa call site.
         # context_valid: optional [B, L_ctx] bool/int, True/1 = real token -- masks padded context keys.
         x = text_embs
-        context_attn_mask = context_attn_mask_from_valid(context_valid)
+        context, context_attn_mask = prepare_cross_attn(context, context_valid, self.cross_attn_backend)
         rope_embed = self.rope(x.shape[1], x.device, x.dtype) if self.rope is not None else None
         v_first = None
         for block in self.blocks:
@@ -2918,6 +3075,19 @@ class ModernMultimodalTransformer(nn.Module):
                 composable_checkpoint(block)
         else:
             self.grad_checkpointing = enable
+
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        resolved = resolve_attn_backend(backend)
+        self.attn_backend = resolved
+        for block in self.blocks:
+            block.attn.set_attn_backend(resolved)
+
+    def set_cross_attn_backend(self, backend: Optional[str] = None) -> None:
+        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        self.cross_attn_backend = resolved
+        for block in self.blocks:
+            if block.xattn is not None:
+                block.xattn.set_attn_backend(resolved)
 
 
 def _text_layer_groups(module: nn.Module, pooler_in_head: bool = True):

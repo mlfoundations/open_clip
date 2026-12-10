@@ -29,7 +29,7 @@ sequence packing -- a batch is a set of padded rows, each row ``[one image's pat
 Attention uses torch SDPA with a dense per-sample boolean prefix-LM mask.
 """
 from dataclasses import dataclass
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -40,6 +40,18 @@ try:
 except ImportError:
     DropPath = None
 
+from .attention import (
+    AttnBackendArg,
+    PREFIX_LM_ATTN_BACKENDS,
+    build_flex_padding_mask,
+    build_packed_prefix_lm_block_mask,
+    build_prefix_lm_block_mask,
+    flex_supported,
+    guard_all_invalid_rows,
+    parse_attn_backend_cfg,
+    resolve_attn_backend,
+    self_attention,
+)
 from .layers import LayerNormFp32, RmsNormFp32
 from .model_traits import GENLIP_TRAITS
 from .loss import fused_linear_cross_entropy
@@ -112,6 +124,10 @@ class NaFlexGenLipTrunkCfg:
     # its prefix count shares the existing packed-length host read (no extra CUDA synchronization).
     # Switching modes on a compiled model can trigger recompilation.
     prefix_routing: str = 'mask'
+    # Attention backend for the trunk: None/'auto' -> 'sdpa', 'eager', 'sdpa' (dense prefix-LM mask),
+    # or 'flex' (FlexAttention BlockMask; skips masked/padded/causal tiles without O(B*S^2) mask tensors).
+    # 'varlen' is not supported because prefix-LM mixes bidirectional prefix and causal text within each row.
+    attn_backend: Optional[str] = None
 
 
 _ACT_FN = {
@@ -366,6 +382,7 @@ class GenLipAttention(nn.Module):
         self.head_dim = cfg.width // cfg.num_heads
         self.scale = self.head_dim ** -0.5
         self.gated_attention = cfg.gated_attention
+        self.attn_backend = resolve_attn_backend(cfg.attn_backend, supported=PREFIX_LM_ATTN_BACKENDS)
 
         # The gate is fused into q_proj (extra width chunk), so it shares q_proj's bias (Qwen3-style coupling).
         self.k_proj = nn.Linear(self.width, self.width, bias=bias)
@@ -394,17 +411,20 @@ class GenLipAttention(nn.Module):
             if param is not None:
                 param.zero_()
 
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        self.attn_backend = resolve_attn_backend(backend, supported=PREFIX_LM_ATTN_BACKENDS)
+
     def forward(
             self,
             x: torch.Tensor,
-            attn_mask: Optional[torch.Tensor],
+            attn_mask: Any,
             cos: torch.Tensor,
             sin: torch.Tensor,
             prefix_tokens: PrefixTokens = None,
     ) -> torch.Tensor:
         """Args:
             x: Hidden states of shape ``(B, S, width)``.
-            attn_mask: Boolean mask ``(B, 1, S, S)`` where True means the pair may attend.
+            attn_mask: Boolean mask ``(B, 1, S, S)`` / ``(B, 1, 1, S)`` or FlexAttention ``BlockMask``.
             cos: MRoPE cosine of shape ``(B, S, head_dim)``.
             sin: MRoPE sine of shape ``(B, S, head_dim)``.
             prefix_tokens: Prefix token selection for the in-fusion deltas (see :func:`prefix_linear`).
@@ -422,8 +442,9 @@ class GenLipAttention(nn.Module):
 
         q, k = self.q_norm(q), self.k_norm(k)  # qk-norm over head_dim, before RoPE (Qwen3 order)
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        q, k = q.to(v.dtype), k.to(v.dtype)
 
-        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)  # (B, H, S, head_dim)
+        attn_out = self_attention(q, k, v, attn_mask=attn_mask, backend=self.attn_backend)  # (B, H, S, head_dim)
         attn_out = attn_out.transpose(1, 2)  # (B, S, H, head_dim)
 
         if self.gated_attention:
@@ -541,6 +562,7 @@ class GenLipTrunk(nn.Module):
         if cfg.prefix_ffn_size < 0:
             raise ValueError(f"prefix_ffn_size={cfg.prefix_ffn_size} must be >= 0")
         self.has_prefix_infusion = cfg.prefix_layers > 0 and (cfg.prefix_attn_delta or cfg.prefix_ffn_size > 0)
+        self.attn_backend = resolve_attn_backend(cfg.attn_backend, supported=PREFIX_LM_ATTN_BACKENDS)
         self.layers = nn.ModuleList([
             GenLipBlock(
                 cfg, norm_layer, attn_bias=cfg.attention_bias, mlp_bias=cfg.mlp_bias,
@@ -550,6 +572,12 @@ class GenLipTrunk(nn.Module):
         ])
         self.ln_post = norm_layer(cfg.width)
         self.grad_checkpointing = False
+
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        resolved = resolve_attn_backend(backend, supported=PREFIX_LM_ATTN_BACKENDS)
+        self.attn_backend = resolved
+        for layer in self.layers:
+            layer.self_attn.set_attn_backend(resolved)
 
     def forward(
             self,
@@ -688,6 +716,18 @@ def build_prefix_lm_mask(patch_valid: torch.Tensor, text_valid: torch.Tensor) ->
     return allowed.unsqueeze(1)
 
 
+def build_prefix_lm_attn_mask(
+        patch_valid: torch.Tensor,
+        text_valid: torch.Tensor,
+        attn_backend: str = 'sdpa',
+) -> Any:
+    """Prefix-LM mask for ``[prefix ; text]`` rows: FlexAttention ``BlockMask`` for ``'flex'``, else dense bool."""
+    if attn_backend == 'flex' and flex_supported(patch_valid):
+        key_valid = torch.cat([patch_valid.bool(), text_valid.bool()], dim=1)
+        return build_prefix_lm_block_mask(key_valid, patch_valid.shape[1])
+    return build_prefix_lm_mask(patch_valid, text_valid)
+
+
 def build_packed_prefix_lm_mask(prefix_pos: torch.Tensor, text_pos: torch.Tensor) -> torch.Tensor:
     """Prefix-LM mask for the packed ``[valid prefix ; valid text ; PAD]`` layout, shape ``(B, 1, T, T)``.
 
@@ -717,7 +757,8 @@ def pack_prefix_sequence(
         text_emb: torch.Tensor,
         text_valid: torch.Tensor,
         seq_len: Optional[int] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        attn_backend: str = 'sdpa',
+) -> Tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor, torch.Tensor]:
     """Compact each row to ``[valid prefix ; valid text ; PAD]`` (drops the padding between prefix and text).
 
     Assumes valid tokens are front-contiguous (the NaFlex collate / variable-text collate pad at the end).
@@ -760,7 +801,10 @@ def pack_prefix_sequence(
     pos[:, prefix_dst] = block_pos[:, :, :n_prefix][:, prefix_src]
     pos[:, text_dst] = block_pos[:, :, n_prefix:][:, text_src]
 
-    attn_mask = build_packed_prefix_lm_mask(prefix_dst, text_dst)
+    if attn_backend == 'flex' and flex_supported(prefix_valid):
+        attn_mask = build_packed_prefix_lm_block_mask(k, m, seq_t)
+    else:
+        attn_mask = build_packed_prefix_lm_mask(prefix_dst, text_dst)
     return combined, pos, attn_mask, k, m
 
 
@@ -795,7 +839,8 @@ def packed_caption_loss(
         seq_len, num_prefix = torch.stack([(k + text_valid.bool().sum(dim=1)).amax(), k.sum()]).tolist()
     text_emb = model.embed_text(text)
     combined, pos, attn_mask, k, m = pack_prefix_sequence(
-        prefix_emb, prefix_valid, block_pos, text_emb, text_valid, seq_len=seq_len,
+        prefix_emb, prefix_valid, block_pos, text_emb, text_valid,
+        seq_len=seq_len, attn_backend=model.trunk.attn_backend,
     )
     cos, sin = model.rotary(combined, pos)
     cols = torch.arange(combined.shape[1], device=combined.device)
@@ -816,8 +861,10 @@ def packed_caption_loss(
     )
 
 
-def build_patch_attn_mask(patch_valid: torch.Tensor) -> torch.Tensor:
-    """Compact key-padding mask for bidirectional patch attention, ``(B, 1, 1, Ni)``."""
+def build_patch_attn_mask(patch_valid: torch.Tensor, attn_backend: str = 'sdpa') -> Any:
+    """Bidirectional patch mask: FlexAttention ``BlockMask`` for ``'flex'``, else compact ``(B, 1, 1, Ni)`` bool."""
+    if attn_backend == 'flex' and flex_supported(patch_valid):
+        return build_flex_padding_mask(guard_all_invalid_rows(patch_valid))
     return patch_valid.bool()[:, None, None, :]
 
 
@@ -947,6 +994,18 @@ class NaFlexGenLipVisualAdapter(nn.Module):
         return self.patch_size
 
     @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        cfg = parse_attn_backend_cfg(backend)
+        if cfg is None:
+            return
+        for role in ('vision', 'audio', 'cross'):
+            if getattr(cfg, role) is not None:
+                raise ValueError(f"attn_backend[{role!r}] is not supported by NaFlexGenLip (use 'self' or 'default').")
+        target = cfg.self if cfg.self is not None else cfg.default
+        if target is not None:
+            self.trunk.set_attn_backend(target)
+
+    @torch.jit.ignore
     def no_weight_decay(self):
         return {f'patch_embed.{name}' for name in self.patch_embed.no_weight_decay()}
 
@@ -956,7 +1015,7 @@ class NaFlexGenLipVisualAdapter(nn.Module):
         patch_valid = image['patch_valid']
 
         x = self.patch_embed(patches, patch_coord, patch_valid)
-        attn_mask = build_patch_attn_mask(patch_valid)
+        attn_mask = build_patch_attn_mask(patch_valid, attn_backend=self.trunk.attn_backend)
         pos = build_image_position_ids(patch_coord, patch_valid)
         cos, sin = self.rotary(x, pos)
         x = self.trunk(x, attn_mask, cos, sin, prefix_tokens=x.shape[1])  # ln_post applied inside trunk
@@ -1047,6 +1106,18 @@ class NaFlexGenLip(nn.Module):
         else:
             self.trunk.grad_checkpointing = enable
 
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        cfg = parse_attn_backend_cfg(backend)
+        if cfg is None:
+            return
+        for role in ('vision', 'audio', 'cross'):
+            if getattr(cfg, role) is not None:
+                raise ValueError(f"attn_backend[{role!r}] is not supported by NaFlexGenLip (use 'self' or 'default').")
+        target = cfg.self if cfg.self is not None else cfg.default
+        if target is not None:
+            self.trunk.set_attn_backend(target)
+
     def fsdp_shard_modules(self) -> List[Tuple[str, nn.Module]]:
         """``(name, module)`` pairs to wrap individually for FSDP / activation checkpointing.
 
@@ -1079,7 +1150,7 @@ class NaFlexGenLip(nn.Module):
         txt_emb = self.embed_text(text)  # (B, Lt, width)
         h = torch.cat([img_emb, txt_emb], dim=1)  # (B, S, width)
 
-        attn_mask = build_prefix_lm_mask(patch_valid, text_valid)
+        attn_mask = build_prefix_lm_attn_mask(patch_valid, text_valid, self.trunk.attn_backend)
         pos = build_mrope_position_ids(image['patch_coord'], patch_valid, text_valid)
         cos, sin = self.rotary(h, pos)
 

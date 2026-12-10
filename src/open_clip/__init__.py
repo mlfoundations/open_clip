@@ -1,5 +1,6 @@
 from .version import __version__
 
+from .attention import AttnBackendCfg
 from .coca_model import CoCa
 from .mammut_model import MaMMUT
 from .naflex_genlip_model import NaFlexGenLip
