@@ -271,11 +271,12 @@ You can remove this argument if you do not want to perform zero-shot evaluation 
 
 ### Learning rates for fine-tuning
 
-Set `--text-lr` or `--image-lr` in `open_clip_train.main` to override the base learning rate for a tower.
-For example, `--lr 1e-4 --image-lr 1e-5` fine-tunes the image tower at a lower rate while the text tower
-and shared parameters use `1e-4`. Warmup and the scheduler apply to each base rate, then any layer-wise
-decay applies within the tower. For `const-cooldown`, `--lr-cooldown-end` is the common absolute endpoint
-before layer-wise decay. Use the same tower settings when resuming an optimizer checkpoint.
+Set `--text-lr`, `--image-lr` (`--visual-lr`), or `--audio-lr` in `open_clip_train.main` to override the base
+learning rate for a tower (requires a positive `--lr`). For example, `--lr 1e-4 --image-lr 1e-5` fine-tunes
+the image tower at `0.1x` the global rate while the text tower and shared parameters use `1e-4`. Each tower
+override folds into per-group `lr_scale` (`tower_lr / lr`) and composes multiplicatively with layer-wise decay,
+so warmup, cosine decay, and `const-cooldown` (including `--lr-cooldown-end`) all scale proportionally across
+towers and layers. Use the same tower settings when resuming an optimizer checkpoint.
 
 ### torch.compile
 

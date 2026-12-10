@@ -48,8 +48,8 @@ def get_latest_checkpoint(path: str, remote: bool):
 
 def main(args):
     args = parse_args(args)
-    if args.text_lr is not None or args.image_lr is not None:
-        raise NotImplementedError("--text-lr and --image-lr are only supported by open_clip_train.main.")
+    if args.text_lr is not None or args.image_lr is not None or args.audio_lr is not None:
+        raise NotImplementedError("--text-lr, --image-lr, and --audio-lr are only supported by open_clip_train.main.")
     if args.dataset_type in ("webdataset-audio", "synthetic-audio"):
         raise NotImplementedError("Audio training is only supported by open_clip_train.main.")
 
