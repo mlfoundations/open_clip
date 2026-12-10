@@ -114,7 +114,7 @@ def get_wds_audio_dataset_legacy(args, preprocess_audio, is_train, epoch=0, floo
 
     pipeline = wds_shard_head(args, input_shards, is_train, resampled, shared_epoch, num_shards=num_shards)
 
-    audio_keys = getattr(args, "audio_ext", "flac").split(";")
+    audio_keys = _audio_data._resolve_audio_keys(args)
     variable_text, text_pad_id, _ = _legacy_text_collate(args, tokenizer)
     audio_collate = (
         partial(

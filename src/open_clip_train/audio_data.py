@@ -16,6 +16,7 @@ from open_clip.audio.io import load_audio
 from open_clip.audio.transform import stack_audio_inputs
 
 from open_clip_train.data import (
+    _split_wds_keys,
     create_map_loader,
     SharedEpoch,
     TokenizeText,
@@ -48,7 +49,14 @@ def _audio_loader_kwargs(args):
     return {}
 
 
+def _resolve_audio_keys(args) -> tuple:
+    keys = _split_wds_keys(getattr(args, "audio_ext", "flac") or "flac")
+    return keys or ("flac",)
+
+
 def filter_no_caption_or_no_audio(sample, audio_keys=("wav", "flac", "mp3", "ogg")):
+    if isinstance(audio_keys, str):
+        audio_keys = _split_wds_keys(audio_keys)
     has_caption = "txt" in sample or "json" in sample or "cls" in sample
     has_audio = any(key in sample for key in audio_keys)
     return has_caption and has_audio
@@ -159,7 +167,7 @@ def get_wds_audio_dataset(
         num_shards=num_shards,
     )
 
-    audio_keys = getattr(args, "audio_ext", "flac").split(";")
+    audio_keys = _resolve_audio_keys(args)
     # Shared filter/rename head (sample -> {audio: <raw bytes>, text: <raw caption member>}). Audio decode runs
     # later, after tokenize and the optional length bucketer: the bucketer pools `--bucket-pool` complete
     # samples per worker, so it must see raw compressed bytes -- pre-crop decoded waveforms are far larger
