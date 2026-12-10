@@ -14,6 +14,7 @@ from open_clip.attention import (
     build_packed_prefix_lm_block_mask,
     build_prefix_lm_block_mask,
     cross_attention,
+    flex_supported,
     has_flex,
     has_varlen,
     parse_attn_backend_cfg,
@@ -117,6 +118,14 @@ def test_mask_wrappers_not_dataclasses():
     assert not is_dataclass(VarlenMeta)
 
 
+def _eval_block_mask(block_mask, batch_size: int, seq_len: int, device: torch.device) -> torch.Tensor:
+    b = torch.arange(batch_size, device=device)[:, None, None, None]
+    h = torch.zeros(1, device=device, dtype=torch.long)
+    q = torch.arange(seq_len, device=device)[None, None, :, None]
+    kv = torch.arange(seq_len, device=device)[None, None, None, :]
+    return block_mask.mask_mod(b, h, q, kv)
+
+
 @pytest.mark.parametrize('backend', ['eager', 'flex'])
 def test_prefix_lm_block_mask_parity(backend):
     _needs_backend(backend)
@@ -138,13 +147,16 @@ def test_prefix_lm_block_mask_parity(backend):
     ref_mask = build_prefix_lm_mask(pv, tv)
     ref = self_attention(q, k, v, attn_mask=ref_mask, backend='sdpa')
 
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
     if backend == 'flex':
         mask = build_prefix_lm_block_mask(torch.cat([pv, tv], dim=1), P)
+        assert torch.equal(_eval_block_mask(mask, B, S, dev), ref_mask)
+        if not flex_supported(q):
+            return
     else:
         mask = ref_mask
     out = self_attention(q, k, v, attn_mask=mask, backend=backend)
 
-    tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
     assert torch.allclose(out, ref, atol=tol, rtol=tol)
 
 
@@ -168,6 +180,9 @@ def test_packed_prefix_lm_block_mask_parity():
     ref = self_attention(q, k, v, attn_mask=ref_mask, backend='sdpa')
 
     block_mask = build_packed_prefix_lm_block_mask(k_lens, m_lens, T)
+    assert torch.equal(_eval_block_mask(block_mask, B, T, dev), ref_mask)
+    if not flex_supported(q):
+        return
     out = self_attention(q, k, v, attn_mask=block_mask, backend='flex')
 
     tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
@@ -1096,15 +1111,25 @@ def test_mammut_flex_torch_compile_multi_length():
         assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
 
 
-def test_flex_cpu_grad_fallback():
+def test_flex_cpu_fallback():
     _needs_backend('flex')
     dev = torch.device('cpu')
+    assert not flex_supported(torch.zeros(1, device=dev))
+    with torch.no_grad():
+        assert not flex_supported(torch.zeros(1, device=dev))
+        _, cross_mask = prepare_cross_attn(
+            torch.zeros(2, 8, 16, device=dev),
+            torch.ones(2, 8, dtype=torch.bool, device=dev),
+            'flex',
+        )
+        assert cross_mask.backend == 'sdpa'
+
     img = _make_naflex_image(2, 20, 16, valid_lens=(17, 11), device=dev, dtype=torch.float32)
     text = torch.randint(3, 120, (2, 12), device=dev)
     text[0, 9:] = 0
     text[1, 6:] = 0
 
-    # GenLIP on CPU: grad enabled falls back to dense SDPA; no_grad uses CPU flex
+    # GenLIP on CPU: flex falls back to dense SDPA in both train/grad and eval/no_grad
     torch.manual_seed(23)
     ref_g = NaFlexGenLip(**_tiny_genlip_cfg(attn_backend='sdpa')).to(dev)
     flex_g = NaFlexGenLip(**_tiny_genlip_cfg(attn_backend='flex')).to(dev)
@@ -1120,7 +1145,7 @@ def test_flex_cpu_grad_fallback():
     with torch.no_grad():
         torch.testing.assert_close(flex_g(img, text)['logits'], ref_g(img, text)['logits'], atol=1e-4, rtol=1e-4)
 
-    # MaMMUT modern on CPU with grad enabled (vision + self + cross flex all fall back cleanly)
+    # MaMMUT modern on CPU (vision + self + cross flex all fall back cleanly)
     torch.manual_seed(24)
     ref_m = MaMMUT(**_tiny_naflex_mammut_cfg(text_arch='modern')).to(dev)
     flex_m = MaMMUT(**_tiny_naflex_mammut_cfg(
