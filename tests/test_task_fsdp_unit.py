@@ -56,13 +56,15 @@ class DummyLoss(nn.Module):
 
 def test_normalize_scalar_params_squeezes_len1():
     sd = {
-        "logit_scale": torch.tensor([4.6]),    # [1] -> scalar
-        "logit_bias": torch.tensor([-0.5]),    # [1] -> scalar
+        "logit_scale": torch.tensor([4.6]),    # [1] -> scalar (listed)
+        "logit_bias": torch.tensor([-0.5]),    # [1] -> scalar (listed)
+        "vr_lambda": torch.tensor([0.5]),      # [1] -> unchanged (not listed)
         "weight": torch.randn(3, 3),           # unchanged
     }
-    result = TrainingTask._normalize_scalar_params(sd)
+    result = TrainingTask._normalize_scalar_params(sd, {"logit_scale", "logit_bias"})
     assert result["logit_scale"].ndim == 0
     assert result["logit_bias"].ndim == 0
+    assert result["vr_lambda"].shape == (1,)
     assert result["weight"].ndim == 2
 
 
@@ -71,7 +73,7 @@ def test_normalize_scalar_params_ignores_longer_vectors():
         "embedding": torch.randn(5),
         "scale": torch.tensor([1.0]),
     }
-    result = TrainingTask._normalize_scalar_params(sd)
+    result = TrainingTask._normalize_scalar_params(sd, {"embedding", "scale"})
     assert result["embedding"].ndim == 1 and result["embedding"].shape[0] == 5
     assert result["scale"].ndim == 0
 
@@ -316,10 +318,8 @@ def test_fsdp_export_preserves_shapes_for_shared_module_keys(mock_fsdp_sharding)
     "precompiled", [False, True], ids=["compile_during_fsdp", "compile_before_fsdp"]
 )
 def test_fsdp_compiled_exports_normalize_canonical_keys(
-    mock_fsdp_sharding, monkeypatch, inference, precompiled
+    mock_fsdp_sharding, inference, precompiled
 ):
-    from torch.distributed.checkpoint import state_dict as dcp_state_dict
-
     model = _modern_clip()
     model.text.blocks[1].temperature = nn.Parameter(torch.tensor(0.25))
     expected = model.state_dict()
@@ -330,12 +330,6 @@ def test_fsdp_compiled_exports_normalize_canonical_keys(
         compile_blocks=not precompiled, compile_kwargs={"backend": "eager"}
     )
 
-    # Exercise exports when collected weights retain the wrappers' raw keys.
-    monkeypatch.setattr(
-        dcp_state_dict,
-        "get_model_state_dict",
-        lambda model, *, options: model.state_dict(),
-    )
     raw = model.state_dict()
     assert raw["text.blocks.1._orig_mod.temperature"].shape == (1,)
     assert raw["text.blocks.1._orig_mod.attn.vr_lambda"].shape == (1,)

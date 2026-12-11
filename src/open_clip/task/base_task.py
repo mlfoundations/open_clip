@@ -287,7 +287,10 @@ class TrainingTask(nn.Module):
         if offload_policy is not None:
             fsdp_kwargs['offload_policy'] = offload_policy
 
-        # Give FSDP2 a dimension to shard and remember every key for shared scalars.
+        # Reshape any 0-D (scalar) params to 1-D [1] so FSDP2 has a dim-0 to shard
+        # (e.g. logit_scale, logit_bias; ops like .exp() / multiplication broadcast
+        # identically on [1]). Preserve sharing for aliased scalars and record their
+        # canonical keys so checkpoint export restores only these params to 0-D.
         model = unwrap_model(self.trainable_module)
         reshaped_params = {}
         for name, param in list(model.named_parameters(remove_duplicate=False)):
@@ -299,12 +302,13 @@ class TrainingTask(nn.Module):
                 else:
                     parent = model
                     attr_name = parts[0]
-                reshaped = reshaped_params.get(param)
+                param_id = id(param)
+                reshaped = reshaped_params.get(param_id)
                 if reshaped is None:
                     reshaped = nn.Parameter(
-                        param.detach().unsqueeze(0), requires_grad=param.requires_grad
+                        param.detach().unsqueeze(0), requires_grad=param.requires_grad,
                     )
-                    reshaped_params[param] = reshaped
+                    reshaped_params[param_id] = reshaped
                 setattr(parent, attr_name, reshaped)
                 self._fsdp_reshaped_scalar_keys.add(self._strip_compiled_key(name))
                 if self._verbose:
@@ -371,19 +375,17 @@ class TrainingTask(nn.Module):
         return self
 
     @staticmethod
-    def _normalize_scalar_params(sd: dict, keys: Optional[set[str]] = None) -> dict:
-        """Squeeze [1] tensors back to 0-D scalars for checkpoint compatibility.
-
-        When keys is None, normalize all [1] tensors as in the original helper.
-        """
-        for key, val in sd.items():
-            if (keys is None or key in keys) and val.shape == (1,):
+    def _normalize_scalar_params(sd: dict, keys: set[str]) -> dict:
+        """Squeeze FSDP-reshaped [1] tensors back to 0-D scalars for checkpoint compatibility."""
+        for key in keys:
+            val = sd.get(key)
+            if val is not None and val.shape == (1,):
                 sd[key] = val.squeeze(0)
         return sd
 
     @staticmethod
     def _strip_compiled_key(key: str) -> str:
-        return key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+        return key.replace('._orig_mod.', '.').removeprefix('_orig_mod.')
 
     @classmethod
     def _strip_compiled_keys(cls, sd: dict) -> dict:
@@ -426,9 +428,10 @@ class TrainingTask(nn.Module):
     def _reconcile_state_dict_shapes(cls, model: nn.Module, sd: dict) -> dict:
         """Reconcile 0-D vs 1-D tensor shapes between checkpoint and model.
 
-        When crossing the FSDP/non-FSDP boundary, logit_scale and logit_bias
-        may differ in shape (0-D scalar vs 1-D [1]). This reshapes checkpoint
-        tensors with canonical keys to match the model's current parameter shapes.
+        When crossing the FSDP/non-FSDP boundary, FSDP-reshaped 0-D scalar
+        parameters (e.g. logit_scale, logit_bias) may differ in shape (0-D vs
+        1-D [1]). This reshapes checkpoint tensors with canonical keys to match
+        the model's current parameter shapes.
         """
         model_sd = cls._strip_compiled_keys(
             dict(model.named_parameters(remove_duplicate=False))
@@ -459,7 +462,7 @@ class TrainingTask(nn.Module):
             else:
                 # nn.Module.load_state_dict expects the live model's keys.
                 model_keys = model.state_dict().keys()
-                if any("_orig_mod" in k for k in model_keys):
+                if any('_orig_mod' in k for k in model_keys):
                     clean_to_model = {self._strip_compiled_key(k): k for k in model_keys}
                     sd = {clean_to_model.get(k, k): v for k, v in sd.items()}
                 model.load_state_dict(sd, strict=strict)
