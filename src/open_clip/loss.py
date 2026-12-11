@@ -23,8 +23,14 @@ except ImportError:
 
 
 def _all_gather_with_grad(tensor):
-    if dist_fcol is not None and hasattr(dist_fcol, "all_gather_tensor_autograd"):
-        return dist_fcol.all_gather_tensor_autograd(tensor.contiguous(), gather_dim=0, group=dist.group.WORLD)
+    if dist_fcol is not None:
+        # torch 2.13 renamed all_gather_tensor_autograd to all_gather_single_autograd and deprecated the old name.
+        all_gather = (
+            getattr(dist_fcol, "all_gather_single_autograd", None)
+            or getattr(dist_fcol, "all_gather_tensor_autograd", None)
+        )
+        if all_gather is not None:
+            return all_gather(tensor.contiguous(), gather_dim=0, group=dist.group.WORLD)
     return torch.cat(torch.distributed.nn.all_gather(tensor), dim=0)
 
 
