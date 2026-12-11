@@ -100,6 +100,8 @@ def load_checkpoint(
     """Load full checkpoint from a .pt file. Returns start_epoch.
 
     Under FSDP, this is a collective operation (all ranks must call).
+    ``is_distributed`` is retained for compatibility. The task normalizes
+    checkpoint keys in both distributed and single-process loads.
     """
     from open_clip_train.file_utils import pt_load
     checkpoint = pt_load(path, map_location='cpu')
@@ -111,10 +113,7 @@ def load_checkpoint(
 
     if 'epoch' in checkpoint:
         start_epoch = checkpoint["epoch"]
-        sd = checkpoint["state_dict"]
-        if not is_distributed and sd and next(iter(sd)).startswith('module.'):
-            sd = {k.removeprefix('module.'): v for k, v in sd.items()}
-        task_sd = {"state_dict": sd}
+        task_sd = {"state_dict": checkpoint["state_dict"]}
         if 'state_dict_ema' in checkpoint:
             task_sd["state_dict_ema"] = checkpoint["state_dict_ema"]
         task.load_state_dict(task_sd)

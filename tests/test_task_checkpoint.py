@@ -4,17 +4,16 @@ Covers:
 - save_checkpoint/load_checkpoint round-trip preserves model, optimizer,
   scaler, and EMA state
 - Raw weights checkpoint (no epoch wrapper) loads via the `else` branch
-- 'module.' prefix stripping when loading a DDP-trained checkpoint
-  non-distributed
+- DDP and torch.compile prefixes in full, bare, and EMA weights
 - state_dict_for_inference prefers EMA when present
 - _reconcile_state_dict_shapes handles 0-D <-> 1-D (FSDP boundary) mismatch
 """
 import pytest
 import torch
-import torch.nn as nn
-
+from torch import nn
 from util_test import create_tiny_model
-from open_clip.task import CLIPTask, save_checkpoint, load_checkpoint
+
+from open_clip.task import CLIPTask, TrainingTask, load_checkpoint, save_checkpoint
 
 
 def _make_task():
@@ -176,26 +175,39 @@ def test_load_checkpoint_raw_state_dict_no_epoch(tmp_path):
         assert torch.equal(pa, pb)
 
 
-def test_load_checkpoint_strips_module_prefix_when_not_distributed(tmp_path):
-    """DDP saves keys with 'module.' prefix; non-distributed load should strip it."""
-    task_a = _make_task()
-    _mutate_model(task_a.trainable_module)
-    optim_a = torch.optim.SGD(task_a.parameters(), lr=0.01)
-    ckpt = save_checkpoint(task_a, optim_a, epoch=3)
-    # Simulate DDP-saved checkpoint by prefixing every model key with 'module.'
-    ckpt['state_dict'] = {f'module.{k}': v for k, v in ckpt['state_dict'].items()}
+@pytest.mark.parametrize('is_distributed', [False, True], ids=['single', 'distributed'])
+@pytest.mark.parametrize('epoch', [None, 3], ids=['bare', 'full'])
+@pytest.mark.parametrize('prefix', ['module.', 'module._orig_mod.', '_orig_mod.module.'])
+def test_load_checkpoint_restores_ddp_weights(tmp_path, prefix, epoch, is_distributed):
+    model = nn.Linear(2, 2)
+    task = TrainingTask(model)
+    weights = {k: torch.ones_like(v) for k, v in model.state_dict().items()}
+    prefixed = {f'{prefix}{k}': v for k, v in weights.items()}
+    checkpoint = prefixed if epoch is None else {'epoch': epoch, 'state_dict': prefixed}
     path = tmp_path / 'ddp_ckpt.pt'
-    torch.save(ckpt, path)
+    torch.save(checkpoint, path)
 
-    task_b = _make_task()
-    start_epoch = load_checkpoint(task_b, str(path), is_distributed=False)
-    assert start_epoch == 3
-    # Model state should match despite the prefix in the on-disk checkpoint
-    for (na, pa), (nb, pb) in zip(
-        task_a.trainable_module.named_parameters(),
-        task_b.trainable_module.named_parameters(),
-    ):
-        assert torch.equal(pa, pb)
+    start_epoch = load_checkpoint(task, str(path), is_distributed=is_distributed)
+
+    assert start_epoch == (0 if epoch is None else epoch)
+    torch.testing.assert_close(model.state_dict(), weights, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('prefix', ['module.', 'module._orig_mod.', '_orig_mod.module.'])
+def test_load_checkpoint_restores_ddp_ema_weights(tmp_path, prefix):
+    task = TrainingTask(nn.Linear(2, 2)).setup_ema()
+    model_weights = task.trainable_module.state_dict()
+    ema_weights = {k: torch.ones_like(v) for k, v in model_weights.items()}
+    path = tmp_path / 'ddp_ema_ckpt.pt'
+    torch.save({
+        'epoch': 3,
+        'state_dict': model_weights,
+        'state_dict_ema': {f'{prefix}{k}': v for k, v in ema_weights.items()},
+    }, path)
+
+    assert load_checkpoint(task, str(path), is_distributed=True) == 3
+
+    torch.testing.assert_close(task.trainable_module_ema.module.state_dict(), ema_weights, rtol=0, atol=0)
 
 
 def test_state_dict_for_inference_without_ema_returns_trainable():

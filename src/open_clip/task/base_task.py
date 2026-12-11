@@ -445,11 +445,19 @@ class TrainingTask(nn.Module):
                     sd[key] = val.squeeze(0)
         return sd
 
+    @classmethod
+    def _normalize_checkpoint_keys(cls, sd: dict) -> dict:
+        """Normalize keys saved through torch.compile and DDP wrappers."""
+        sd = cls._strip_compiled_keys(sd)
+        if sd and all(k.startswith('module.') for k in sd):
+            return {k.removeprefix('module.'): v for k, v in sd.items()}
+        return sd
+
     def load_state_dict(self, state_dict: dict, strict: bool = True, **kwargs):
         """Load state dict for both main and EMA weights."""
         if 'state_dict' in state_dict:
             model = unwrap_model(self.trainable_module)
-            sd = self._strip_compiled_keys(state_dict['state_dict'])
+            sd = self._normalize_checkpoint_keys(state_dict['state_dict'])
             sd = self._reconcile_state_dict_shapes(model, sd)
             if self._fsdp_enabled:
                 from torch.distributed.checkpoint.state_dict import (
@@ -468,7 +476,7 @@ class TrainingTask(nn.Module):
                 model.load_state_dict(sd, strict=strict)
         if 'state_dict_ema' in state_dict and self.trainable_module_ema is not None:
             self.trainable_module_ema.module.load_state_dict(
-                self._strip_compiled_keys(state_dict['state_dict_ema']), strict=strict,
+                self._normalize_checkpoint_keys(state_dict['state_dict_ema']), strict=strict,
             )
 
     def state_dict_for_inference(self) -> dict:
