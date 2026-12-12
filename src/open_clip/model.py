@@ -886,14 +886,13 @@ def resize_pos_embed(state_dict, model, interpolation: str = 'bicubic', antialia
 
 
 def resize_text_pos_embed(state_dict, model, interpolation: str = 'linear', antialias: bool = False):
-    pos_embed_key = 'positional_embedding' if 'positional_embedding' in state_dict else 'text.positional_embedding'
+    prefix = "" if "positional_embedding" in state_dict else "text."
+    pos_embed_key = prefix + "positional_embedding"
     old_pos_embed = state_dict.get(pos_embed_key, None)
     if old_pos_embed is None:
         return
-    # FIXME add support for text cls_token
-    model_pos_embed = getattr(model, 'positional_embedding', None)
-    if model_pos_embed is None:
-        model_pos_embed = getattr(getattr(model, 'text', None), 'positional_embedding', None)
+    text = getattr(model, "text", model)
+    model_pos_embed = getattr(text, "positional_embedding", None)
     if model_pos_embed is None:
         return
 
@@ -906,6 +905,13 @@ def resize_text_pos_embed(state_dict, model, interpolation: str = 'linear', anti
         return
 
     _logger.info('Resizing text position embedding num_pos from %s to %s', old_num_pos, num_pos)
+    # CoCa appends CLS after the text tokens. Only resize the token positions.
+    cls_pos = None
+    if prefix + "cls_emb" in state_dict and getattr(text, "cls_emb", None) is not None:
+        old_pos_embed, cls_pos = old_pos_embed[:-1], old_pos_embed[-1:]
+        old_num_pos -= 1
+        num_pos -= 1
+
     old_pos_embed = old_pos_embed.reshape(1, old_num_pos, old_width).permute(0, 2, 1)
     old_pos_embed = F.interpolate(
         old_pos_embed,
@@ -914,8 +920,9 @@ def resize_text_pos_embed(state_dict, model, interpolation: str = 'linear', anti
         antialias=antialias,
         align_corners=False,
     )
-    old_pos_embed = old_pos_embed.permute(0, 2, 1)[0]
-    new_pos_embed = old_pos_embed
+    new_pos_embed = old_pos_embed.permute(0, 2, 1)[0]
+    if cls_pos is not None:
+        new_pos_embed = torch.cat([new_pos_embed, cls_pos], dim=0)
 
     state_dict[pos_embed_key] = new_pos_embed
 
