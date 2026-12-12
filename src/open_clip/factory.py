@@ -919,7 +919,8 @@ def get_tokenizer(
     elif schema is None and identifier:
         # Try built-in config lookup using the identifier (original model_name)
         _logger.info(f"Attempting to load config from built-in: {identifier}")
-        config = get_model_config(identifier)
+        # Same name cleaning as create_model, so 'ViT-B/16-SigLIP' resolves to the 'ViT-B-16-SigLIP' config
+        config = get_model_config(identifier.replace('/', '-'))
 
     # Check if config determination failed completely (should only be possible if initial schema parsing failed badly)
     if config is None:
