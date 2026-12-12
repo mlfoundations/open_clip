@@ -26,6 +26,21 @@ def test_create_model_loads_generative_checkpoint(tmp_path, model_name):
         assert torch.equal(reloaded.state_dict()[k], v), k
 
 
+@pytest.mark.parametrize('projection', [{'proj_bias': True}, {'proj_type': 'none'}], ids=['biased', 'none'])
+@pytest.mark.parametrize('strict', [True, False])
+def test_load_clip_checkpoint_into_custom_text_clip(tmp_path, projection, strict):
+    vision_cfg = open_clip.CLIPVisionCfg(image_size=32, patch_size=8, width=32, layers=1, head_width=16)
+    text_cfg = open_clip.CLIPTextCfg(context_length=8, vocab_size=64, width=32, heads=2, layers=1, **projection)
+    model = CLIP(32, vision_cfg, text_cfg).eval()
+    ckpt = tmp_path / 'clip.pt'
+    torch.save(model.state_dict(), ckpt)
+
+    reloaded = open_clip.CustomTextCLIP(32, vision_cfg, text_cfg).eval()
+    load_checkpoint(reloaded, str(ckpt), strict=strict)
+    text = torch.tensor([[62, 3, 5, 63, 0, 0, 0, 0]])
+    torch.testing.assert_close(reloaded.encode_text(text), model.encode_text(text))
+
+
 def test_load_siglip_checkpoint_into_clip_non_strict(tmp_path):
     torch.manual_seed(0)
     siglip = _tiny_clip(init_logit_bias=-10.)
