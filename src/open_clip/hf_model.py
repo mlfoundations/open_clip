@@ -278,8 +278,15 @@ class HFTextEncoder(nn.Module):
         has_pooler = (pooler is not None) and (next(pooler.parameters(), None) is not None)
         has_proj = not isinstance(self.proj, nn.Identity)
 
+        # Encoder-final norm after the last layer (mT5 final_layer_norm, M2M100/NLLB layer_norm, ModernBERT
+        # final_norm), grouped with the last layer like the native tower's ln_final.
+        final_norm_attr = cfg_names.get("final_norm_attr")
+        final_norm = getattr(encoder, final_norm_attr, None) if final_norm_attr else None
+
         groups = [("embeddings", [embeddings])]
         groups += [(f"layer.{i}", [layer]) for i, layer in enumerate(layer_list)]
+        if final_norm is not None and len(groups) > 1:
+            groups[-1][1].append(final_norm)
         if has_pooler and not pooler_in_head:
             groups.append(("pooler", [pooler]))
         head = ([pooler] if (has_pooler and pooler_in_head) else []) + ([self.proj] if has_proj else [])
