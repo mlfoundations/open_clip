@@ -840,32 +840,57 @@ def convert_to_custom_text_state_dict(state_dict: dict):
     return state_dict
 
 
-def resize_pos_embed(state_dict, model, interpolation: str = 'bicubic', antialias: bool = True):
+def resize_pos_embed(
+        state_dict,
+        model,
+        interpolation: str = 'bicubic',
+        antialias: bool = True,
+        pos_embed_image_size: Optional[Union[int, Tuple[int, int]]] = None,
+):
     # Rescale the grid of position embeddings when loading from state_dict
     visual = getattr(model, 'visual', None)
     if not hasattr(visual, 'grid_size'):
         return
     if state_dict.get('visual.positional_embedding') is not None and hasattr(visual, 'positional_embedding'):
         pos_embed_key = 'visual.positional_embedding'
+        stride = getattr(visual, 'patch_size', None)
     elif (
             state_dict.get('visual.attnpool.positional_embedding') is not None
             and hasattr(getattr(visual, 'attnpool', None), 'positional_embedding')
     ):
         pos_embed_key = 'visual.attnpool.positional_embedding'
+        stride = getattr(visual, 'output_stride', 32)
     else:
         return
     old_pos_embed = state_dict[pos_embed_key]
-    grid_size = to_2tuple(visual.grid_size)
+    grid_size = tuple(to_2tuple(visual.grid_size))
     extra_tokens = 1  # FIXME detect different token configs (ie no class token, or more)
-    new_seq_len = grid_size[0] * grid_size[1] + extra_tokens
-    if new_seq_len == old_pos_embed.shape[0]:
-        return
 
     if extra_tokens:
         pos_emb_tok, pos_emb_img = old_pos_embed[:extra_tokens], old_pos_embed[extra_tokens:]
     else:
         pos_emb_tok, pos_emb_img = None, old_pos_embed
-    old_grid_size = to_2tuple(int(math.sqrt(len(pos_emb_img))))
+
+    num_img_tokens = len(pos_emb_img)
+    old_grid_size = None
+    if pos_embed_image_size is not None and stride is not None:
+        old_h, old_w = to_2tuple(pos_embed_image_size)
+        stride_h, stride_w = to_2tuple(stride)
+        candidate = (old_h // stride_h, old_w // stride_w)
+        if candidate[0] * candidate[1] == num_img_tokens:
+            old_grid_size = candidate
+    if old_grid_size is None:
+        if num_img_tokens == grid_size[0] * grid_size[1]:
+            return
+        side = int(math.sqrt(num_img_tokens))
+        if side * side != num_img_tokens:
+            raise ValueError(
+                f"Cannot infer non-square source grid for {pos_embed_key} ({num_img_tokens} tokens); "
+                f"pass pos_embed_image_size."
+            )
+        old_grid_size = (side, side)
+    if old_grid_size == grid_size:
+        return
 
     _logger.info('Resizing position embedding grid-size from %s to %s', old_grid_size, grid_size)
     orig_dtype = pos_emb_img.dtype
