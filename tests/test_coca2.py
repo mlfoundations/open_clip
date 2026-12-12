@@ -523,6 +523,32 @@ def test_coca_generate_uses_config_special_ids(with_prompt):
     assert config.to_dict() == original_config
 
 
+@pytest.mark.parametrize('fixed_output_length', [False, True])
+def test_coca_generate_preserves_structured_output(fixed_output_length):
+    transformers = pytest.importorskip('transformers')
+    model = _tiny_modern_coca().eval()
+    config = transformers.GenerationConfig(
+        max_length=5,
+        eos_token_id=7,
+        forced_bos_token_id=7,  # Stop on the first step.
+        pad_token_id=5,
+        return_dict_in_generate=True,
+        output_scores=True,
+    )
+
+    out = model.generate(
+        torch.randn(1, 3, 64, 64),
+        text=torch.tensor([11]),
+        generation_config=config,
+        fixed_output_length=fixed_output_length,
+    )
+
+    expected = torch.tensor([[11, 7, 5, 5, 5]] if fixed_output_length else [[11, 7]])
+    assert torch.equal(out.sequences, expected)
+    assert out['sequences'] is out.sequences
+    assert len(out.scores) == 1 and out.scores[0].shape == (1, 64)
+
+
 def test_coca_generate_validates_effective_max_new_tokens_length():
     transformers = pytest.importorskip('transformers')
     model = _tiny_modern_coca().eval()

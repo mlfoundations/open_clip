@@ -5,13 +5,14 @@ This module requires ``transformers`` and is imported lazily by model
 """
 import copy
 import logging
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 from transformers import GenerationConfig
 from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.utils import ModelOutput
 
 _logger = logging.getLogger(__name__)
 
@@ -414,7 +415,7 @@ def generate_multimodal(
         repetition_penalty: float = 1.0,
         fixed_output_length: bool = False,
         generation_config: Optional[GenerationConfig] = None,
-) -> torch.Tensor:
+) -> Union[torch.Tensor, ModelOutput]:
     if stopping_criteria is not None:
         import warnings
         warnings.warn(
@@ -496,18 +497,16 @@ def generate_multimodal(
                 **generate_kwargs,
             )
 
-            if fixed_output_length and output.shape[1] < target_len:
-                pad_len = target_len - output.shape[1]
-                output = torch.cat(
-                    (output, torch.full(
-                        (output.shape[0], pad_len), pad_token_id,
-                        device=image_embs.device, dtype=output.dtype,
-                    )),
-                    dim=1,
-                )
+            sequences = output.sequences if isinstance(output, ModelOutput) else output
+            if fixed_output_length and sequences.shape[1] < target_len:
+                pad_len = target_len - sequences.shape[1]
+                padding = sequences.new_full((sequences.shape[0], pad_len), pad_token_id)
+                sequences = torch.cat((sequences, padding), dim=1)
 
-            if squeeze_output:
-                output = output.squeeze(0)
-            return output
+            if isinstance(output, ModelOutput):
+                # Keep the batch dimension aligned with scores and other generation metadata.
+                output.sequences = sequences
+                return output
+            return sequences.squeeze(0) if squeeze_output else sequences
     finally:
         model.train(was_training)
