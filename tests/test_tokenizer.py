@@ -157,3 +157,14 @@ def test_mask_tokenize_single_string_input():
     assert out_rand.shape == (1, 10)
     out_simple = simple_mask_tokenize("hello world", 10, 0, 1, tok.encode)
     assert out_simple.shape == (1, 10)
+
+
+def test_get_tokenizer_accepts_slash_model_names():
+    # create_model resolves 'PE-Core-B/16' to the built-in 'PE-Core-B-16' config, so get_tokenizer must too
+    from open_clip import get_tokenizer
+
+    dashed = get_tokenizer('PE-Core-B-16')
+    slashed = get_tokenizer('PE-Core-B/16')
+    assert dashed.context_length == 32
+    assert slashed.context_length == dashed.context_length
+    assert torch.equal(slashed("a photo of a cat"), dashed("a photo of a cat"))
