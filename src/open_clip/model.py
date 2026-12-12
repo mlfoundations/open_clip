@@ -830,7 +830,8 @@ convert_weights_to_fp16 = convert_weights_to_lp  # backwards compat
 
 # used to maintain checkpoint compatibility
 def convert_to_custom_text_state_dict(state_dict: dict):
-    if 'text_projection' in state_dict:
+    # A biased projection has separate weight and bias keys, and some text towers have no projection.
+    if 'text_projection' in state_dict or 'token_embedding.weight' in state_dict:
         # old format state_dict, move text tower -> .text
         new_state_dict = {}
         for k, v in state_dict.items():
