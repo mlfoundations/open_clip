@@ -1,5 +1,4 @@
 import torch
-import pytest
 
 
 def test_whisper_encoder_uses_gradient_checkpointing(monkeypatch):
@@ -40,8 +39,6 @@ def test_whisper_encoder_uses_gradient_checkpointing(monkeypatch):
 
 
 def test_htsat_basic_layer_checkpointing_handles_tuple_output():
-    torchlibrosa = pytest.importorskip("torchlibrosa", reason="HTSAT checkpointing test requires torchlibrosa")
-    assert torchlibrosa is not None
     from open_clip.audio.htsat import BasicLayer
 
     layer = BasicLayer(

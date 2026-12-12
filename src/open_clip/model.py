@@ -20,20 +20,18 @@ from .model_traits import CLIP_TRAITS
 from .hf_model import HFTextEncoder
 from .modified_resnet import ModifiedResNet
 from .timm_model import TimmModel
+from .layers import FrozenBatchNorm2dFp32, RmsNormFp32
 from .transformer import (
     LayerNormFp32,
     LayerNorm,
     QuickGELU,
-    Attention,
     VisionTransformer,
     TextTransformer,
     ModernTextTransformer,
-    MultimodalTransformer,
-    MultimodalDecoder,
     text_global_pool,
     lock_text_tower,
 )
-from .utils import to_2tuple
+from .utils import scaled_matmul, squeeze_scalar, to_2tuple
 
 
 @dataclass
@@ -170,6 +168,7 @@ class CLIPTextCfg:
     hf_proj_type: str = 'mlp'
     hf_pooler_type: str = 'mean_pooler'  # attentional pooling for HF models
     hf_model_config: Optional[dict] = None  # HF config overrides, e.g. {"hidden_dropout_prob": 0.0}
+    hf_model_dtype: Optional[str] = None  # target load dtype for HF tower ('float32', 'float16', 'bfloat16')
 
 
 def get_cast_dtype(precision: str):
@@ -318,7 +317,7 @@ def _build_text_tower(
     if text_cfg.text_arch == "modern":
         if text_cfg.hf_model_name:
             raise ValueError("text_arch='modern' cannot be combined with hf_model_name.")
-        text = ModernTextTransformer(text_cfg, output_dim=embed_dim)
+        text = ModernTextTransformer(text_cfg, output_dim=embed_dim, cast_dtype=cast_dtype)
     elif text_cfg.hf_model_name:
         text = HFTextEncoder(
             text_cfg.hf_model_name,
@@ -328,6 +327,7 @@ def _build_text_tower(
             pretrained=text_cfg.hf_model_pretrained,
             output_tokens=text_cfg.output_tokens,
             model_config=text_cfg.hf_model_config,
+            dtype=text_cfg.hf_model_dtype,
         )
     else:
         act_layer = QuickGELU if quick_gelu else nn.GELU
@@ -372,9 +372,9 @@ def _build_text_tower(
 
 
 def _compute_logits(image_features, text_features, logit_scale, logit_bias=None):
-    image_logits = logit_scale * image_features @ text_features.T
+    image_logits = scaled_matmul(image_features, text_features, logit_scale)
     if logit_bias is not None:
-        image_logits += logit_bias
+        image_logits = image_logits + squeeze_scalar(logit_bias)
     return image_logits, image_logits.T
 
 
@@ -762,40 +762,60 @@ class CustomTextCLIP(nn.Module):
             image_features, text_features, self.logit_scale.exp(), self.logit_bias, self.output_dict)
 
 
-def convert_weights_to_lp(model: nn.Module, dtype=torch.float16):
-    """Convert applicable model parameters to low-precision (bf16 or fp16)"""
+_KEEP_FP32_MODULES = (LayerNormFp32, RmsNormFp32, nn.modules.batchnorm._BatchNorm, FrozenBatchNorm2dFp32)
 
-    def _convert_weights(l):
-        if isinstance(l, (nn.Conv1d, nn.Conv2d, nn.Linear)):
-            l.weight.data = l.weight.data.to(dtype)
-            if l.bias is not None:
-                l.bias.data = l.bias.data.to(dtype)
 
-        if isinstance(l, Attention):
-            for attr in [*[f"{s}_proj_weight" for s in ["in", "q", "k", "v"]], "in_proj_bias", "bias_k", "bias_v"]:
-                tensor = getattr(l, attr, None)
-                if tensor is not None:
-                    tensor.data = tensor.data.to(dtype)
+def convert_weights_to_lp(
+        model: nn.Module,
+        dtype=torch.float16,
+        *,
+        force_fp32_norms: bool = False,
+):
+    """Convert model weights to low-precision (bf16 or fp16) without rounding fp32-kept norms or logit scales.
 
-        if isinstance(l, (CLIP, TextTransformer, MultimodalTransformer, MultimodalDecoder)):
-            # convert text nn.Parameter projections / heads (nn.Linear variants are handled above)
-            for attr_name in ("text_projection", "lm_head"):
-                attr = getattr(l, attr_name, None)
-                if attr is not None and isinstance(attr, nn.Parameter):
-                    attr.data = attr.data.to(dtype)
+    Leaves ``LayerNormFp32``, ``RmsNormFp32``, ``BatchNorm`` (incl. frozen) modules, RoPE ``*inv_freq`` buffers,
+    and top-level scalar ``logit_scale``/``logit_bias`` parameters (and their grads) in fp32.
+    If ``force_fp32_norms`` is True, also upgrades exact ``nn.LayerNorm`` / ``nn.RMSNorm`` instances to
+    their fp32-computing variants before casting. Custom subclasses retain their existing behavior.
+    """
+    fp32_tensor_ids = set()
+    for attr_name in ("logit_scale", "logit_bias"):
+        attr = getattr(model, attr_name, None)
+        if isinstance(attr, nn.Parameter) and attr.numel() == 1:
+            fp32_tensor_ids.add(id(attr))
+            if attr.grad is not None:
+                fp32_tensor_ids.add(id(attr.grad))
+    for buf_name, buf in model.named_buffers():
+        if buf_name.endswith("inv_freq"):
+            fp32_tensor_ids.add(id(buf))
 
-        if isinstance(l, VisionTransformer):
-            # convert vision nn.Parameter projections
-            attr = getattr(l, "proj", None)
-            if attr is not None:
-                attr.data = attr.data.to(dtype)
+    def _cast(t: torch.Tensor) -> torch.Tensor:
+        if not t.is_floating_point():
+            return t
+        if id(t) in fp32_tensor_ids:
+            return t.float()
+        return t.to(dtype)
 
-        # MaMMUT model-level image->text kv projection (raw nn.Parameter)
-        attr = getattr(l, "map_viz2txt_kv", None)
-        if attr is not None:
-            attr.data = attr.data.to(dtype)
+    visited = set()
 
-    model.apply(_convert_weights)
+    def _convert(module: nn.Module):
+        if id(module) in visited:
+            return
+        visited.add(id(module))
+        if force_fp32_norms:
+            # These variants only override forward; preserve module identity, parameters, and hooks.
+            if type(module) is nn.LayerNorm:
+                module.__class__ = LayerNormFp32
+            elif type(module) is nn.RMSNorm:
+                module.__class__ = RmsNormFp32
+        if isinstance(module, _KEEP_FP32_MODULES):
+            module.float()
+            return
+        module._apply(_cast, recurse=False)
+        for child in module.children():
+            _convert(child)
+
+    _convert(model)
 
 
 convert_weights_to_fp16 = convert_weights_to_lp  # backwards compat
@@ -822,10 +842,20 @@ def convert_to_custom_text_state_dict(state_dict: dict):
 
 def resize_pos_embed(state_dict, model, interpolation: str = 'bicubic', antialias: bool = True):
     # Rescale the grid of position embeddings when loading from state_dict
-    old_pos_embed = state_dict.get('visual.positional_embedding', None)
-    if old_pos_embed is None or not hasattr(model.visual, 'grid_size'):
+    visual = getattr(model, 'visual', None)
+    if not hasattr(visual, 'grid_size'):
         return
-    grid_size = to_2tuple(model.visual.grid_size)
+    if state_dict.get('visual.positional_embedding') is not None and hasattr(visual, 'positional_embedding'):
+        pos_embed_key = 'visual.positional_embedding'
+    elif (
+            state_dict.get('visual.attnpool.positional_embedding') is not None
+            and hasattr(getattr(visual, 'attnpool', None), 'positional_embedding')
+    ):
+        pos_embed_key = 'visual.attnpool.positional_embedding'
+    else:
+        return
+    old_pos_embed = state_dict[pos_embed_key]
+    grid_size = to_2tuple(visual.grid_size)
     extra_tokens = 1  # FIXME detect different token configs (ie no class token, or more)
     new_seq_len = grid_size[0] * grid_size[1] + extra_tokens
     if new_seq_len == old_pos_embed.shape[0]:
@@ -838,7 +868,8 @@ def resize_pos_embed(state_dict, model, interpolation: str = 'bicubic', antialia
     old_grid_size = to_2tuple(int(math.sqrt(len(pos_emb_img))))
 
     _logger.info('Resizing position embedding grid-size from %s to %s', old_grid_size, grid_size)
-    pos_emb_img = pos_emb_img.reshape(1, old_grid_size[0], old_grid_size[1], -1).permute(0, 3, 1, 2)
+    orig_dtype = pos_emb_img.dtype
+    pos_emb_img = pos_emb_img.float().reshape(1, old_grid_size[0], old_grid_size[1], -1).permute(0, 3, 1, 2)
     pos_emb_img = F.interpolate(
         pos_emb_img,
         size=grid_size,
@@ -846,12 +877,12 @@ def resize_pos_embed(state_dict, model, interpolation: str = 'bicubic', antialia
         antialias=antialias,
         align_corners=False,
     )
-    pos_emb_img = pos_emb_img.permute(0, 2, 3, 1).reshape(1, grid_size[0] * grid_size[1], -1)[0]
+    pos_emb_img = pos_emb_img.permute(0, 2, 3, 1).reshape(1, grid_size[0] * grid_size[1], -1)[0].to(orig_dtype)
     if pos_emb_tok is not None:
         new_pos_embed = torch.cat([pos_emb_tok, pos_emb_img], dim=0)
     else:
         new_pos_embed = pos_emb_img
-    state_dict['visual.positional_embedding'] = new_pos_embed
+    state_dict[pos_embed_key] = new_pos_embed
 
 
 def resize_text_pos_embed(state_dict, model, interpolation: str = 'linear', antialias: bool = False):
@@ -862,7 +893,9 @@ def resize_text_pos_embed(state_dict, model, interpolation: str = 'linear', anti
     # FIXME add support for text cls_token
     model_pos_embed = getattr(model, 'positional_embedding', None)
     if model_pos_embed is None:
-        model_pos_embed = getattr(model.text, 'positional_embedding', None)
+        model_pos_embed = getattr(getattr(model, 'text', None), 'positional_embedding', None)
+    if model_pos_embed is None:
+        return
 
     old_num_pos = old_pos_embed.shape[0]
     old_width = old_pos_embed.shape[1]

@@ -4,8 +4,8 @@ import torch
 
 
 def assign_learning_rate(optimizer, new_lr):
-    # Each param group may carry an ``lr_scale`` (layer-wise LR decay); groups without one default to 1.0, so this
-    # stays byte-identical to a flat schedule for the non-decay path.
+    # Each param group may carry an ``lr_scale`` (layer-wise LR decay and/or per-tower LR scaling); groups
+    # without one default to 1.0, so this stays byte-identical to a flat schedule for the default path.
     for param_group in optimizer.param_groups:
         scaled_lr = new_lr * param_group.get("lr_scale", 1.0)
         lr = param_group["lr"]
@@ -16,8 +16,7 @@ def assign_learning_rate(optimizer, new_lr):
 
 
 def get_learning_rate(optimizer):
-    # Report the (unscaled) base LR -- the largest per-group LR, i.e. the lr_scale==1.0 group(s). For a flat
-    # schedule every group is equal, so this matches the previous param_groups[0] behaviour.
+    # Report the largest actual group LR. For a flat schedule every group has the same LR.
     lrs = [
         pg["lr"].item() if isinstance(pg["lr"], torch.Tensor) else pg["lr"]
         for pg in optimizer.param_groups

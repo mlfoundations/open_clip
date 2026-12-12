@@ -46,9 +46,8 @@ def _build_multimodal_decoder_tower(
         )
 
     if multimodal_cfg.text_arch == 'modern':
-        # modern decoder is cfg-driven and ignores quick_gelu / cast_dtype norm selection
-        # (act/norm come from mlp_type / norm_type, matching ModernTextTransformer)
-        decoder = ModernMultimodalDecoder(multimodal_cfg, output_dim=embed_dim)
+        # modern decoder is cfg-driven (act/norm come from mlp_type / norm_type, matching ModernTextTransformer)
+        decoder = ModernMultimodalDecoder(multimodal_cfg, output_dim=embed_dim, cast_dtype=cast_dtype)
         decoder.variable_text = bool(multimodal_cfg.variable_text)
         return decoder
 

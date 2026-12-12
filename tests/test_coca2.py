@@ -24,12 +24,12 @@ TINY_KW = dict(
 )
 
 
-def _tiny_coca(attentional_pool=True, seed=0, **text_over):
+def _tiny_coca(attentional_pool=True, seed=0, cast_dtype=None, **text_over):
     kw = {k: dict(v) if isinstance(v, dict) else v for k, v in TINY_KW.items()}
     kw['vision_cfg']['attentional_pool'] = attentional_pool
     kw['text_cfg'].update(text_over)
     torch.manual_seed(seed)
-    return CoCa(**kw)
+    return CoCa(**kw, cast_dtype=cast_dtype)
 
 
 @pytest.mark.parametrize('mode', ['parallel', 'cascade'])
@@ -68,6 +68,58 @@ def test_attentional_pool_legacy_bool_unchanged():
     with torch.no_grad():
         out = model(torch.randn(2, 3, 64, 64), torch.randint(1, 60, (2, 16)))
     assert out['image_features'].shape == (2, 64)
+
+
+@pytest.mark.parametrize('mode', [True, 'parallel', 'cascade'])
+def test_vision_forward_intermediates_normalize(mode):
+    """normalize_intermediates must not apply the output_dim-sized ln_post of the legacy single-pooler CoCa
+    tower (width 96 != output_dim 64) to the width-dim encoder tokens; the paper modes norm encoder tokens."""
+    visual = _tiny_coca(attentional_pool=mode).eval().visual
+    image = torch.randn(2, 3, 64, 64)
+    with torch.no_grad():
+        plain = visual.forward_intermediates(image, intermediates_only=True)['image_intermediates']
+        normed = visual.forward_intermediates(
+            image, normalize_intermediates=True, intermediates_only=True)['image_intermediates']
+    assert plain[0].shape == normed[0].shape == (2, 96, 2, 2)
+    assert torch.allclose(plain[0], normed[0]) == (mode is True)
+
+
+@pytest.mark.parametrize('mode', [True, 'parallel', 'cascade'])
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16], ids=['bf16', 'fp16'])
+def test_coca_low_precision(mode, dtype):
+    """precision='bf16'/'fp16' path (cast_dtype + convert_weights_to_lp) wires LayerNormFp32 into CoCa's
+    attentional poolers and runs cleanly across both towers and decoder on CPU and CUDA."""
+    from open_clip.layers import LayerNormFp32
+    from open_clip.model import convert_weights_to_lp
+
+    torch.manual_seed(0)
+    image = torch.randn(2, 3, 64, 64)
+    text = torch.randint(1, 60, (2, 16))
+    ref = _tiny_coca(attentional_pool=mode).eval()
+    with torch.no_grad():
+        ref_image_features = ref.encode_image(image)
+        ref_text_features = ref.encode_text(text)
+
+    devices = ['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']
+    for device in devices:
+        model = _tiny_coca(attentional_pool=mode, cast_dtype=dtype).eval()
+        model.load_state_dict(ref.state_dict())
+        model.to(device)
+        convert_weights_to_lp(model, dtype=dtype)
+        for pooler in (model.visual.attn_pool, model.visual.attn_pool_contrastive):
+            if pooler is not None:
+                assert isinstance(pooler.ln_k, LayerNormFp32) and pooler.ln_k.weight.dtype == torch.float32
+                assert isinstance(pooler.ln_q, LayerNormFp32) and pooler.ln_q.weight.dtype == torch.float32
+        img_dev = image.to(device=device, dtype=dtype)
+        txt_dev = text.to(device=device)
+        with torch.no_grad():
+            image_features = model.encode_image(img_dev)
+            text_features = model.encode_text(txt_dev)
+            out = model(img_dev, txt_dev)
+        assert image_features.dtype == text_features.dtype == dtype
+        assert torch.isfinite(out['logits'].float()).all()
+        torch.testing.assert_close(image_features.float().cpu(), ref_image_features, atol=0.05, rtol=0)
+        torch.testing.assert_close(text_features.float().cpu(), ref_text_features, atol=0.05, rtol=0)
 
 
 def test_vision_lock_includes_attentional_poolers():
@@ -117,6 +169,11 @@ def test_coca2_config():
     assert model.text.correct_cls_mask is True
     assert model.visual.attn_pool_type == 'cascade'
     assert model.visual.attn_pool_contrastive is not None
+
+
+def test_coca_force_context_length_applies_to_decoder():
+    model = open_clip.create_model('coca_ViT-B-32', force_context_length=80)
+    assert model.context_length == model.text_decoder.context_length == 80
 
 
 def test_multimodal_transformer_calls_init_parameters_from_constructor(monkeypatch):
@@ -403,6 +460,14 @@ def test_coca_generate_copies_generation_config_and_fills_special_ids():
     assert config.eos_token_id is None
     assert config.pad_token_id is None
     assert config.use_cache is True
+
+
+def test_coca_generate_uses_seq_len_when_generation_config_has_no_length():
+    transformers = pytest.importorskip('transformers')
+    model = _tiny_modern_coca().eval()
+    config = transformers.GenerationConfig(max_length=None)
+    out = model.generate(torch.randn(2, 3, 64, 64), seq_len=6, fixed_output_length=True, generation_config=config)
+    assert out.shape == (2, 6)
 
 
 def test_coca_generate_honors_max_new_tokens_from_generation_config():

@@ -163,8 +163,6 @@ def test_factory_attaches_traits_that_agree_with_config(name):
     """Drift test: the config prediction equals what the factory attached to the built model."""
     if "naflex" in name.lower() and not _NAFLEX_AVAILABLE:
         pytest.skip("timm NaFlex support not available")
-    if "clap" in name.lower() and "naflex" not in name.lower():
-        pytest.importorskip("torchlibrosa")
     model = open_clip.create_model(name, load_weights=False)
     attached = model.__dict__["traits"]
     assert isinstance(attached, ModelTraits)

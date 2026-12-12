@@ -59,6 +59,17 @@ _logger = logging.getLogger('open_clip_train.main')
 LATEST_CHECKPOINT_NAME = "epoch_latest.pt"
 
 
+def _create_grad_scaler(precision: str, device):
+    """Create a GradScaler for fp16 AMP (DTensor reduces found_inf across FSDP2 shards automatically)."""
+    if precision != "amp":
+        return None
+    device_type = device.type if isinstance(device, torch.device) else str(device).split(":")[0]
+    try:
+        return torch.amp.GradScaler(device=device_type)
+    except (AttributeError, TypeError):
+        return torch.cuda.amp.GradScaler()
+
+
 def main(args):
     args = parse_args(args)
 
@@ -72,6 +83,19 @@ def main(args):
 
     # fully initialize distributed device environment
     device = init_distributed_device(args)
+
+    if args.fsdp and args.distributed and args.precision in ('bf16', 'fp16'):
+        if args.precision == 'bf16':
+            suggestion = (
+                "Use --precision 'amp_bf16' (fp32 master weights with FSDP2 mixed precision) "
+                "or --precision 'pure_bf16' (uniform bf16 weights)."
+            )
+        else:
+            suggestion = "Use --precision 'amp' (fp32 master weights with FSDP2 mixed precision)."
+        raise ValueError(
+            f"--fsdp is not compatible with static mixed --precision {args.precision!r} "
+            f"(FSDP2 requires uniform original parameter dtypes within each shard). {suggestion}"
+        )
 
     # get the name of the experiments
     if args.name is None:
@@ -389,9 +413,9 @@ def main(args):
     # When FSDP is on, autocast is always suppressed — MP policy handles dtype casting.
     fsdp_mp_dtype = None  # param_dtype for MixedPrecisionPolicy (None = no param casting)
     if args.fsdp:
-        if args.precision in ('amp', 'fp16', 'pure_fp16'):
+        if args.precision in ('amp', 'pure_fp16'):
             fsdp_mp_dtype = torch.float16
-        elif args.precision in ('amp_bf16', 'amp_bfloat16', 'bf16', 'pure_bf16'):
+        elif args.precision in ('amp_bf16', 'amp_bfloat16', 'pure_bf16'):
             fsdp_mp_dtype = torch.bfloat16
         # else: fp32 — fsdp_mp_dtype stays None (no param casting, fp32 reduce only)
 
@@ -451,6 +475,9 @@ def main(args):
                 pooler_in_head=args.text_pooler_in_head,
                 wd_exclude_patterns=args.wd_exclude_patterns,
                 fallback_list=args.opt_fallback_list,
+                text_lr=args.text_lr,
+                image_lr=args.image_lr,
+                audio_lr=args.audio_lr,
             ),
             device=device,
             tensorize=use_tensor_learning_rate,
@@ -469,15 +496,7 @@ def main(args):
                 f'Created {type(optimizer).__name__} ({args.opt}) optimizer: {defaults}'
             )
 
-        scaler = None
-        need_scaler = (args.precision == "amp")
-        if args.fsdp:
-            need_scaler = (fsdp_mp_dtype == torch.float16)
-        if need_scaler:
-            try:
-                scaler = torch.amp.GradScaler(device=device)
-            except (AttributeError, TypeError):
-                scaler = torch.cuda.amp.GradScaler()
+        scaler = _create_grad_scaler(args.precision, device)
 
     # optionally resume from a checkpoint
     start_epoch = 0
@@ -646,12 +665,15 @@ def main(args):
 
         # Saving checkpoints.
         sharded_ckpt = args.fsdp and args.fsdp_checkpoint == 'sharded'
+        save_epoch = completed_epoch == args.epochs or (
+            args.save_frequency > 0 and (completed_epoch % args.save_frequency) == 0
+        )
+        previous_epoch = 0
+        if args.save_frequency > 0:
+            previous_epoch = (completed_epoch - 1) // args.save_frequency * args.save_frequency
 
         if sharded_ckpt:
             # Sharded DCP — all ranks write shard files to a directory
-            save_epoch = completed_epoch == args.epochs or (
-                args.save_frequency > 0 and (completed_epoch % args.save_frequency) == 0
-            )
             if save_epoch:
                 save_sharded_checkpoint(
                     train_state.task, train_state.optimizer,
@@ -684,8 +706,7 @@ def main(args):
                     os.rename(tmp_dir, latest_dir)
                     if os.path.exists(trash_dir):
                         shutil.rmtree(trash_dir)
-            if args.delete_previous_checkpoint and args.save_logs:
-                previous_epoch = completed_epoch - args.save_frequency
+            if args.delete_previous_checkpoint and args.save_logs and save_epoch:
                 if previous_epoch > 0:
                     prev_dir = os.path.join(args.checkpoint_path, f"epoch_{previous_epoch}")
                     if os.path.isdir(prev_dir):
@@ -705,15 +726,12 @@ def main(args):
                 )
 
             if args.save_logs:
-                if completed_epoch == args.epochs or (
-                    args.save_frequency > 0 and (completed_epoch % args.save_frequency) == 0
-                ):
+                if save_epoch:
                     torch.save(
                         checkpoint_dict,
                         os.path.join(args.checkpoint_path, f"epoch_{completed_epoch}.pt"),
                     )
-                if args.delete_previous_checkpoint:
-                    previous_epoch = completed_epoch - args.save_frequency
+                if args.delete_previous_checkpoint and save_epoch:
                     if previous_epoch > 0:
                         previous_checkpoint = os.path.join(args.checkpoint_path, f"epoch_{previous_epoch}.pt")
                         if os.path.exists(previous_checkpoint):

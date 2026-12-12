@@ -105,6 +105,8 @@ If model uses transformers tokenizers, ensure `transformers` is installed.
 
 See also this [[Clip Colab]](https://colab.research.google.com/github/mlfoundations/open_clip/blob/main/docs/Interacting_with_open_clip.ipynb).
 
+To visualize ViT attention maps, see [this example](docs/attention_maps.md).
+
 To compute billions of embeddings efficiently, you can use [clip-retrieval](https://github.com/rom1504/clip-retrieval) which has openclip support.
 
 ### Pretrained models
@@ -120,8 +122,13 @@ More details about our pretrained models are available [here](docs/PRETRAINED.md
 
 You can find more about the models we support (e.g. number of parameters, FLOPs) in [this table](docs/model_profile.csv).
 
-NOTE: Many existing checkpoints use the QuickGELU activation from the original OpenAI models. This activation is actually less efficient than native torch.nn.GELU in recent versions of PyTorch. The model defaults are now nn.GELU, so one should use model definitions with `-quickgelu` postfix for the OpenCLIP pretrained weights. All OpenAI pretrained weights will always default to QuickGELU. One can also use the non `-quickgelu` model definitions with pretrained weights using QuickGELU but there will be an accuracy drop, for fine-tune that will likely vanish for longer runs.
+NOTE: Many existing checkpoints use the QuickGELU activation from the original OpenAI models. This activation is actually less efficient than native torch.nn.GELU in recent versions of PyTorch. The model defaults are now nn.GELU, so one should use model definitions with `-quickgelu` postfix for pretrained weights that were trained with QuickGELU. This includes all OpenAI (`pretrained='openai'`) weights: loading them with a non `-quickgelu` model name (e.g. `ViT-B-32`) builds the model with nn.GELU and only emits a `QuickGELU mismatch` warning. One can also use the non `-quickgelu` model definitions with pretrained weights using QuickGELU but there will be an accuracy drop, for fine-tune that will likely vanish for longer runs.
 Future trained models will use nn.GELU.
+
+```python
+# OpenAI weights were trained with QuickGELU; use the -quickgelu model name (or pass force_quick_gelu=True)
+model, _, preprocess = open_clip.create_model_and_transforms('ViT-B-32-quickgelu', pretrained='openai')
+```
 
 ### Loading models
 
@@ -132,7 +139,7 @@ You can also load checkpoints from huggingface this way. To do so, download the 
 
 ```python
 # pretrained also accepts local paths
-model, _, preprocess = open_clip.create_model_and_transforms('ViT-B-32', pretrained='laion2b_s34b_b79k') 
+model, _, preprocess = open_clip.create_model_and_transforms('ViT-B-32', pretrained='/path/to/my/b32.pt')
 ```
 
 ### Audio-text models (CLAP 2)
@@ -234,6 +241,10 @@ Running regression tests against a specific git revision or tag:
     OPEN_CLIP_TEST_REG_MODELS=models.txt python -m pytest -x -s -v -m regression_test
     ```
 
+#### Workflow actions
+
+The actions used in `.github/workflows` are locked to commits in `.github/workflows/actions.lock`. After adding or changing a `uses:` line, run `gh actions-lock` from the repository root and commit the updated file. It is a GitHub CLI extension, installed once with `gh extension install github/gh-actions-lock`.
+
 ### Sample single-process running code:
 
 ```bash
@@ -262,6 +273,15 @@ For a validation CSV with several captions per image, set `--val-csv-image-id-ke
 (or use another column shared by rows for the same image). Retrieval uses the first
 image embedding for each ID and ranks the best matching caption for image-to-text.
 Each caption is still a separate text-to-image query. The validation loss is unchanged.
+
+### Learning rates for fine-tuning
+
+Set `--text-lr`, `--image-lr` (`--visual-lr`), or `--audio-lr` in `open_clip_train.main` to override the base
+learning rate for a tower (requires a positive `--lr`). For example, `--lr 1e-4 --image-lr 1e-5` fine-tunes
+the image tower at `0.1x` the global rate while the text tower and shared parameters use `1e-4`. Each tower
+override folds into per-group `lr_scale` (`tower_lr / lr`) and composes multiplicatively with layer-wise decay,
+so warmup, cosine decay, and `const-cooldown` (including `--lr-cooldown-end`) all scale proportionally across
+towers and layers. Use the same tower settings when resuming an optimizer checkpoint.
 
 ### torch.compile
 
@@ -323,13 +343,16 @@ torchrun --nproc_per_node 4 -m open_clip_train.main \
 
 #### Multi-Node
 
-The same script above works, so long as users include information about the number
-of nodes and host node.
+Run the following command on both nodes for a job with four GPUs per node.
+On each node, set `HOST_NODE_ADDR` to the same reachable rendezvous endpoint
+(e.g. `node1.example.com:29400`) and `JOB_ID` to the same unique ID for this run.
 
 ```bash
 cd open_clip/src
-torchrun --nproc_per_node=4 \
-    --rdzv_endpoint=$HOSTE_NODE_ADDR \
+torchrun --nnodes=2 --nproc-per-node=4 \
+    --rdzv-backend=c10d \
+    --rdzv-endpoint="$HOST_NODE_ADDR" \
+    --rdzv-id="$JOB_ID" \
     -m open_clip_train.main \
     --train-data '/data/cc12m/cc12m-train-{0000..2175}.tar' \
     --train-num-samples 10968539 \
@@ -445,7 +468,7 @@ future_df = {"filepath":[], "title":[]}
 for img in imgs:
     caps = coco.imgToAnns[img["id"]]
     for cap in caps:
-        future_df["filepath"].append(img["file_name"])
+        future_df["filepath"].append(os.path.join(ds.root, img["file_name"]))
         future_df["title"].append(cap["caption"])
 pd.DataFrame.from_dict(future_df).to_csv(
   os.path.join(root_path, "train2014.csv"), index=False, sep="\t"
@@ -463,19 +486,19 @@ python -m open_clip_train.main \
     --epochs 1 \
     --workers 3 \
     --model "coca_ViT-L-14" \
+    --pretrained laion2b_s13b_b90k \
     --report-to "wandb" \
     --coca-contrastive-loss-weight 0 \
     --coca-caption-loss-weight 1 \
     --log-every-n-steps 100
 ```
 
-This is a general setting, open_clip has very parameters that can be set, ```python -m open_clip_train.main --help``` should show them. The only relevant change compared to pre-training are the two arguments
+The loss weights enable the captioning objective and disable the contrastive objective during fine-tuning.
 
 ```bash
 --coca-contrastive-loss-weight 0
 --coca-caption-loss-weight 1
 ```
-which make the model only train the generative side.
 
 ### Training with pre-trained language models as text encoder:
 
@@ -550,7 +573,7 @@ python -m open_clip_train.main \
 Audio zero-shot evaluation uses Hugging Face audio classification datasets. Install the optional audio dependencies before running these examples (use `datasets[audio]` for local audio folders, which `datasets` encodes with TorchCodec).
 
 ```bash
-pip install datasets soundfile torchlibrosa
+pip install datasets soundfile
 ```
 
 ESC-50:

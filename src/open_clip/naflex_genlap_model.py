@@ -5,7 +5,8 @@ Same single-transformer, autoregressive-LM-on-captions design as GenLIP, but the
 spectrogram into the same ``{patches, patch_coord=(freq,time), patch_valid}`` contract, so this model reuses
 the entire GenLIP trunk stack -- ``GenLipTrunk``, ``GenLipRotaryEmbedding``, the prefix-LM mask, the untied LM
 head and the memory-efficient fused linear cross-entropy -- unchanged. Only the patch embed (``MelPatchEmbed``)
-and the position-id construction differ.
+and the position-id construction differ. The trunk's optional in-fusion capacity (``prefix_layers``) applies to
+the audio prefix tokens the same way it does to GenLIP's image tokens.
 
 RoPE has two modes, chosen by patch geometry:
   * **1-D time** (``rope_1d=True``; full-height freq strips, ``F == 1``): the time index is broadcast to all
@@ -116,6 +117,7 @@ class NaFlexGenLap(nn.Module):
         self.text_cfg = text_cfg
         self.trunk_cfg = genlap_cfg
         self.pack_prefix = genlap_cfg.pack_prefix
+        self.prefix_routing = genlap_cfg.prefix_routing
         self.output_dict = output_dict
         self.embed_dim = embed_dim
         # 1-D time vs 2-D axial rope; default derives from patch geometry (full-height strips -> 1-D).
@@ -127,10 +129,10 @@ class NaFlexGenLap(nn.Module):
         self.context_length = text_cfg.context_length
 
         # Shared norm policy (trunk norm_type) applied to every body norm: patch/text pre-norms and the trunk.
-        norm_layer = _make_norm_layer(genlap_cfg.norm_type, genlap_cfg.layer_norm_eps)
+        norm_layer = _make_norm_layer(genlap_cfg.norm_type, genlap_cfg.layer_norm_eps, cast_dtype=cast_dtype)
         # audio side
         self.audio_embed = MelPatchEmbed(
-            audio_naflex_cfg, width, norm_eps=genlap_cfg.layer_norm_eps, norm_layer=norm_layer,
+            audio_naflex_cfg, width, norm_eps=genlap_cfg.layer_norm_eps, norm_layer=norm_layer, cast_dtype=cast_dtype,
         )
         # text side (identical to GenLIP)
         self.text_embed = nn.Embedding(text_cfg.vocab_size, text_embed_dim, padding_idx=text_cfg.pad_id)
@@ -144,15 +146,17 @@ class NaFlexGenLap(nn.Module):
 
         # shared trunk + rotary
         self.rotary = GenLipRotaryEmbedding(genlap_cfg)
-        self.trunk = GenLipTrunk(genlap_cfg)
+        self.trunk = GenLipTrunk(genlap_cfg, cast_dtype=cast_dtype)
 
         self.init_weights()
-        if cast_dtype is not None:
-            self.to(dtype=cast_dtype)
 
     @torch.no_grad()
     def init_weights(self, std: float = 0.02):
         init_genlm_weights(self, std)
+
+    @torch.jit.ignore
+    def no_weight_decay(self):
+        return {f'audio_embed.{name}' for name in self.audio_embed.no_weight_decay()}
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable: bool = True, impl: str = 'inline'):
@@ -174,11 +178,11 @@ class NaFlexGenLap(nn.Module):
     def encode_audio(self, audio: Dict[str, torch.Tensor], normalize: bool = False) -> torch.Tensor:
         """Audio-only bidirectional pass -> pooled features (the downstream encoder; no text)."""
         patch_valid = audio['patch_valid']
-        x = self.audio_embed(audio['patches'])
+        x = self.audio_embed(audio['patches'], audio['patch_coord'], patch_valid)
         attn_mask = build_patch_attn_mask(patch_valid)
         pos = build_audio_position_ids(audio['patch_coord'], patch_valid, rope_1d=self.rope_1d)
         cos, sin = self.rotary(x, pos)
-        x = self.trunk(x, attn_mask, cos, sin)  # ln_post applied inside trunk
+        x = self.trunk(x, attn_mask, cos, sin, prefix_tokens=x.shape[1])  # ln_post applied inside trunk
         pv = patch_valid.to(x.dtype)
         pooled = (x * pv.unsqueeze(-1)).sum(dim=1) / pv.sum(dim=1, keepdim=True).clamp(min=1.0)
         pooled = self.audio_proj(pooled)
@@ -192,14 +196,14 @@ class NaFlexGenLap(nn.Module):
     ) -> Tuple[torch.Tensor, int]:
         """Run the shared trunk over ``[audio_patches ; caption_tokens]``; returns ``(hidden, audio_seq_len)``."""
         patch_valid = audio['patch_valid']
-        aud_emb = self.audio_embed(audio['patches'])           # (B, Ni, width)
+        aud_emb = self.audio_embed(audio['patches'], audio['patch_coord'], patch_valid)  # (B, Ni, width)
         txt_emb = self.embed_text(text)                        # (B, Lt, width)
         h = torch.cat([aud_emb, txt_emb], dim=1)               # (B, S, width)
 
         attn_mask = build_prefix_lm_mask(patch_valid, text_valid)
         pos = build_audio_position_ids(audio['patch_coord'], patch_valid, text_valid, rope_1d=self.rope_1d)
         cos, sin = self.rotary(h, pos)
-        h = self.trunk(h, attn_mask, cos, sin)
+        h = self.trunk(h, attn_mask, cos, sin, prefix_tokens=aud_emb.shape[1])
         return self.out_proj(h), aud_emb.shape[1]
 
     def forward(
@@ -231,7 +235,7 @@ class NaFlexGenLap(nn.Module):
             # the first caption token is then predicted from the last *valid* audio token, not a padding slot.
             caption_loss_ce, caption_loss_z = packed_caption_loss(
                 self,
-                self.audio_embed(audio['patches']), audio['patch_valid'],
+                self.audio_embed(audio['patches'], audio['patch_coord'], audio['patch_valid']), audio['patch_valid'],
                 build_audio_position_ids(audio['patch_coord'], audio['patch_valid'], text_valid,
                                          rope_1d=self.rope_1d),
                 text, text_valid,

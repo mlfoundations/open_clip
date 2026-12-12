@@ -1,6 +1,6 @@
 import random
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, Union
+from typing import Any, Dict, Optional, Union
 
 import numpy as np
 import torch
@@ -70,7 +70,12 @@ def float32_to_int16_torch(x: torch.Tensor) -> torch.Tensor:
     return (x * 32767.0).type(torch.int16)
 
 
-def _get_mel(audio_data: torch.Tensor, audio_cfg: Dict[str, Any]) -> torch.Tensor:
+def _get_mel(
+        audio_data: torch.Tensor,
+        audio_cfg: Dict[str, Any],
+        *,
+        max_frames: Optional[int] = None,
+) -> torch.Tensor:
     mel = log_mel_spectrogram(
         audio_data,
         sample_rate=audio_cfg.get("sample_rate", 48000),
@@ -79,6 +84,7 @@ def _get_mel(audio_data: torch.Tensor, audio_cfg: Dict[str, Any]) -> torch.Tenso
         n_mels=audio_cfg.get("mel_bins", 64),
         f_min=audio_cfg.get("fmin", 50),
         f_max=audio_cfg.get("fmax", 14000),
+        max_frames=max_frames,
     )
     return mel.T
 
@@ -147,13 +153,10 @@ class AudioPreprocess:
                         local_mels = [
                             torch.nn.functional.pad(m, (0, 0, 0, chunk_frames - m.shape[0])) for m in local_mels
                         ]
-                    global_mel = mel
-                    if global_mel.shape[0] < chunk_frames:
-                        global_mel = torch.nn.functional.pad(global_mel, (0, 0, 0, chunk_frames - global_mel.shape[0]))
-                    elif global_mel.shape[0] > chunk_frames:
-                        overflow = global_mel.shape[0] - chunk_frames
-                        idx = random.randint(0, overflow)
-                        global_mel = global_mel[idx:idx + chunk_frames]
+                    # global view: whole mel resized to chunk_frames (LAION-CLAP / HF ClapFeatureExtractor)
+                    global_mel = torch.nn.functional.interpolate(
+                        mel[None, None], size=(chunk_frames, mel.shape[1]), mode="bilinear", align_corners=False
+                    )[0, 0]
                     mel_fusion = torch.stack([global_mel] + local_mels, dim=0)
                     longer = True
                 result["mel_fusion"] = mel_fusion

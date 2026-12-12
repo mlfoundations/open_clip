@@ -1,10 +1,5 @@
-import pytest
-
 import open_clip
 from open_clip.clap_model import CLAP
-
-
-pytest.importorskip("torchlibrosa", reason="HTSAT config instantiation tests require torchlibrosa")
 
 
 def test_clap_htsat_tiny_config_instantiates_with_audio_deps():

@@ -194,7 +194,7 @@ class CsvDataset(Dataset):
         return len(self.images)
 
     def __getitem__(self, idx):
-        image = Image.open(str(self.images.iloc[idx]))
+        image = Image.open(str(self.images.iloc[idx])).convert("RGB")
         if self.transforms is not None:
             image = self.transforms(image)
         caption = str(self.captions.iloc[idx])
@@ -257,22 +257,30 @@ def expand_urls(urls, weights=None):
 
 def get_dataset_size(shards):
     shards_list, _ = expand_urls(shards)
-    dir_path = os.path.dirname(shards_list[0])
-    sizes_filename = os.path.join(dir_path, 'sizes.json')
-    len_filename = os.path.join(dir_path, '__len__')
-    if os.path.exists(sizes_filename):
-        sizes = json.load(open(sizes_filename, 'r'))
-        total_size = sum([int(sizes[os.path.basename(shard)]) for shard in shards_list])
-    elif os.path.exists(len_filename):
-        # FIXME this used to be eval(open(...)) but that seemed rather unsafe
-        total_size = ast.literal_eval(open(len_filename, 'r').read())
-    else:
-        total_size = None  # num samples undefined
-        # some common dataset sizes (at time of authors last download)
-        # CC3M (train): 2905954
-        # CC12M: 10968539
-        # LAION-400M: 407332084
-        # LAION-2B (english): 2170337258
+    # Shards from `::`-combined sources can live in different directories, each with its own size info.
+    shards_by_dir = {}
+    for shard in shards_list:
+        shards_by_dir.setdefault(os.path.normpath(os.path.dirname(shard)), []).append(shard)
+    total_size = 0 if shards_by_dir else None
+    for dir_path, dir_shards in shards_by_dir.items():
+        sizes_filename = os.path.join(dir_path, 'sizes.json')
+        len_filename = os.path.join(dir_path, '__len__')
+        if os.path.exists(sizes_filename):
+            with open(sizes_filename, 'r') as f:
+                sizes = json.load(f)
+            total_size += sum([int(sizes[os.path.basename(shard)]) for shard in dir_shards])
+        elif os.path.exists(len_filename):
+            # FIXME this used to be eval(open(...)) but that seemed rather unsafe
+            with open(len_filename, 'r') as f:
+                total_size += ast.literal_eval(f.read())
+        else:
+            total_size = None  # num samples undefined
+            # some common dataset sizes (at time of authors last download)
+            # CC3M (train): 2905954
+            # CC12M: 10968539
+            # LAION-400M: 407332084
+            # LAION-2B (english): 2170337258
+            break
     num_shards = len(shards_list)
     return total_size, num_shards
 
@@ -661,16 +669,23 @@ class ResampledShards2(IterableDataset):
 
 
 class RepeatedShardList(IterableDataset):
-    """An iterable dataset that repeats a finite shard list."""
+    """Endlessly repeat a shard list, reshuffling each pass with seed + epoch."""
 
-    def __init__(self, urls):
+    def __init__(self, urls, seed=0, epoch=0):
         super().__init__()
         self.urls, _ = expand_urls(urls)
         assert isinstance(self.urls[0], str)
+        self.seed = seed
+        self.epoch = epoch
 
     def __iter__(self):
+        epoch = self.epoch.get_value() if isinstance(self.epoch, SharedEpoch) else self.epoch
+        # same order on every node/worker so split_by_node/split_by_worker stay disjoint
+        rng = random.Random(self.seed + epoch)
+        urls = list(self.urls)
         while True:
-            for url in self.urls:
+            rng.shuffle(urls)
+            for url in urls:
                 yield dict(url=url)
 
 
@@ -810,18 +825,17 @@ def wds_shard_head(
             input_shards, weights=args.train_data_upsampling_factors, deterministic=True, epoch=shared_epoch,
         )]
     elif repeat:
-        pipeline = [RepeatedShardList(input_shards)]
+        pipeline = [RepeatedShardList(input_shards, seed=args.seed, epoch=shared_epoch)]
     else:
         pipeline = [wds.SimpleShardList(expand_urls(input_shards)[0])]
 
     if is_train:
         shard_size, shard_initial, sample_size, sample_initial = wds_shuffle_sizes()
         if not resampled:
-            pipeline.extend([
-                detshuffle2(bufsize=shard_size, initial=shard_initial, seed=args.seed, epoch=shared_epoch),
-                wds.split_by_node,
-                wds.split_by_worker,
-            ])
+            if not repeat:
+                pipeline.append(
+                    detshuffle2(bufsize=shard_size, initial=shard_initial, seed=args.seed, epoch=shared_epoch))
+            pipeline.extend([wds.split_by_node, wds.split_by_worker])
         pipeline.extend([
             tarfile_to_samples_nothrow,
             wds.shuffle(bufsize=sample_size, initial=sample_initial),
@@ -829,6 +843,22 @@ def wds_shard_head(
     else:
         pipeline.extend([wds.split_by_worker, wds.tarfile_to_samples(handler=log_and_continue)])
     return pipeline
+
+
+def _require_non_empty_pass(src, *, num_batches: int, batch_size: int):
+    """Raise if a full pass yields nothing; with_epoch() would otherwise restart it forever."""
+    empty = True
+    for item in src:
+        empty = False
+        yield item
+    if empty:
+        worker_info = get_worker_info()
+        worker = f"worker {worker_info.id}" if worker_info is not None else "the main process"
+        raise RuntimeError(
+            f"WebDataset train pipeline in {worker} yielded 0 batches in a full shard pass "
+            f"(needs {num_batches} batches of --batch-size {batch_size}). "
+            f"Use fewer --workers, smaller --batch-size, --dataset-resampled, or check for dropped/corrupt samples."
+        )
 
 
 def create_wds_loader(
@@ -846,8 +876,14 @@ def create_wds_loader(
         num_batches = round_fn(num_samples / global_batch_size)
         num_workers = max(1, args.workers)
         num_worker_batches = round_fn(num_batches / num_workers)
+        if num_worker_batches < 1:
+            raise ValueError(
+                f"Train epoch of {num_samples} samples is less than one batch per data worker "
+                f"(--batch-size {args.batch_size} x world size {args.world_size} x {num_workers} worker(s))."
+            )
         num_batches = num_worker_batches * num_workers
         num_samples = num_batches * global_batch_size
+        dataset.append(partial(_require_non_empty_pass, num_batches=num_worker_batches, batch_size=args.batch_size))
         dataset = dataset.with_epoch(num_worker_batches)
     else:
         num_batches = math.ceil(num_samples / args.batch_size)

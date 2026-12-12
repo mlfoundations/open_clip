@@ -18,10 +18,13 @@ makes the 1-D case fall out of the same builder without a separate code path.
 """
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
+
+from open_clip.layers import LayerNormFp32
+from open_clip.pos_embed import factorized_pos_embed
 
 
 @dataclass
@@ -50,6 +53,10 @@ class AudioNaFlexCfg:
     # audio). "floor" = per-clip mel min (quiet relative to the clip); "silence" = absolute dB silence floor
     # (-100, true acoustic silence); "repeat" = repeat the last real frame.
     patch_pad_mode: str = "floor"
+    pos_embed: str = 'none'  # 'none' or 'factorized'; additive patch positions, independent of RoPE
+    pos_embed_size: int = 32  # learned table length per axis (frequency, time)
+    # False: resize each axis independently. True: resize both to max(freq, time), then crop.
+    pos_embed_ar_preserving: bool = False
 
     @classmethod
     def from_clip_audio_cfg(cls, clip_cfg) -> "AudioNaFlexCfg":
@@ -198,22 +205,68 @@ class MelPatchEmbed(nn.Module):
             width: int,
             norm_eps: float = 1e-6,
             norm_layer: Optional[Callable[[int], nn.Module]] = None,
+            cast_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
+        fp32_norm = cast_dtype in (torch.float16, torch.bfloat16)
         # norm_pre follows the trunk norm policy when supplied; defaults to LayerNorm (back-compat, e.g. CLAP).
         if norm_layer is None:
-            norm_layer = lambda dim: nn.LayerNorm(dim, eps=norm_eps)
+            ln_cls = LayerNormFp32 if fp32_norm else nn.LayerNorm
+            norm_layer = lambda dim: ln_cls(dim, eps=norm_eps)
         # input_norm is fixed to LayerNorm: its mean-centering is meaningful on raw (non-zero-mean) log-mel input.
-        self.norm_input = nn.LayerNorm(cfg.patch_dim) if cfg.input_norm else None
+        input_norm_cls = LayerNormFp32 if fp32_norm else nn.LayerNorm
+        self.norm_input = input_norm_cls(cfg.patch_dim) if cfg.input_norm else None
         self.proj = nn.Linear(cfg.patch_dim, width, bias=cfg.proj_bias)
         # Optional post-projection norm: equalizes the audio stream's scale entering the shared trunk
         # (mirrors GenLipPatchEmbed.norm_pre).
         self.norm_pre = norm_layer(width) if cfg.pre_norm else nn.Identity()
+        if cfg.pos_embed not in ('none', 'factorized'):
+            raise ValueError(f"unknown pos_embed={cfg.pos_embed!r}")
+        self.pos_embed_ar_preserving = cfg.pos_embed_ar_preserving
+        self.pos_embed_y: Optional[nn.Parameter] = None
+        self.pos_embed_x: Optional[nn.Parameter] = None
+        if cfg.pos_embed == 'factorized':
+            if cfg.pos_embed_size < 1:
+                raise ValueError('pos_embed_size must be positive')
+            # y / x follow patch_coord's (frequency, time) order; 1-D full-height strips omit the freq axis.
+            if not cfg.is_1d_time:
+                self.pos_embed_y = nn.Parameter(torch.empty(cfg.pos_embed_size, width))
+            self.pos_embed_x = nn.Parameter(torch.empty(cfg.pos_embed_size, width))
+        self.reset_parameters()
 
-    def forward(self, patches: torch.Tensor) -> torch.Tensor:
+    @torch.no_grad()
+    def reset_parameters(self):
+        """Initialize direct position parameters; child modules manage their own defaults."""
+        for param in self.pos_embed_params():
+            nn.init.normal_(param, std=0.02)
+
+    def pos_embed_params(self):
+        return tuple(p for p in (self.pos_embed_y, self.pos_embed_x) if p is not None)
+
+    @torch.jit.ignore
+    def no_weight_decay(self):
+        return {
+            name for name, param in (('pos_embed_y', self.pos_embed_y), ('pos_embed_x', self.pos_embed_x))
+            if param is not None
+        }
+
+    def forward(
+            self,
+            patches: torch.Tensor,
+            patch_coord: Optional[torch.Tensor] = None,
+            patch_valid: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         if self.norm_input is not None:
             patches = self.norm_input(patches)
-        return self.norm_pre(self.proj(patches))
+        x = self.proj(patches)
+        if self.pos_embed_y is not None or self.pos_embed_x is not None:
+            if patch_coord is None:
+                raise ValueError('factorized pos_embed needs patch_coord')
+            pos = factorized_pos_embed(
+                self.pos_embed_y, self.pos_embed_x, patch_coord, patch_valid, self.pos_embed_ar_preserving,
+            )
+            x = x + pos.to(x.dtype)
+        return self.norm_pre(x)
 
 
 class AudioNaFlexPatchify:
@@ -252,18 +305,14 @@ class AudioNaFlexPatchify:
         # for clips still shorter than one time patch is handled in mel_to_patches via patch_pad_mode.
         if waveform.shape[-1] < self.cfg.window_size:
             waveform = torch.cat([waveform, waveform.new_zeros(self.cfg.window_size - waveform.shape[-1])])
-        mel = _get_mel(waveform, self.mel_cfg)  # (T, n_mels)
 
+        max_frames = None
         if self.max_audio_tokens is not None:
-            # Total tokens = freq_tokens * time_tokens, so cap by WHOLE time columns (not a flat patch count):
-            # keep the first max_time time-patches -> freq_tokens * max_time <= max_audio_tokens, with every
-            # freq row preserved. Truncating the flattened patch list instead would drop entire freq rows
-            # under the freq-outer/time-inner ordering.
-            max_time = max(1, self.max_audio_tokens // self.cfg.freq_tokens)
+            # Cap whole time columns so every frequency row keeps the same number of patches.
+            max_time = self.max_audio_tokens // self.cfg.freq_tokens
             max_frames = max_time * self.cfg.patch_time
-            if mel.shape[0] > max_frames:
-                mel = mel[:max_frames]
 
+        mel = _get_mel(waveform, self.mel_cfg, max_frames=max_frames)  # (T, n_mels)
         return mel_to_patches(
             mel, self.cfg.patch_freq, self.cfg.patch_time, self.cfg.in_chans, pad_mode=self.cfg.patch_pad_mode,
         )

@@ -45,7 +45,7 @@ def _build_text_decoder_tower(
 
     if multimodal_cfg.text_arch == 'modern':
         # modern decoder is cfg-driven; act/norm come from mlp_type / norm_type (quick_gelu N/A)
-        return ModernMultimodalTransformer(multimodal_cfg, vocab_size=embed_dim)
+        return ModernMultimodalTransformer(multimodal_cfg, vocab_size=embed_dim, cast_dtype=cast_dtype)
 
     act_layer = QuickGELU if quick_gelu else nn.GELU
     norm_layer = (
@@ -203,12 +203,14 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
                 trunk_dim,
                 n_head=vision_cfg.attn_pooler_heads,
                 n_queries=vision_cfg.attn_pooler_queries,
+                norm_layer=norm_layer,
             )
             self.attn_pool_contrastive = AttentionalPooler(
                 embed_dim,
                 embed_dim if self.attn_pool_type == 'cascade' else trunk_dim,
                 n_head=vision_cfg.attn_pooler_heads,
                 n_queries=1,
+                norm_layer=norm_layer,
             )
             with torch.no_grad():  # match VisionTransformer.init_parameters pooler query init
                 nn.init.normal_(self.attn_pool.query, std=embed_dim ** -0.5)

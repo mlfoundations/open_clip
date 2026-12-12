@@ -176,7 +176,7 @@ class ResizeKeepRatio:
     ):
         """Get parameters
         """
-        source_size = img.size[::-1]  # h, w
+        source_size = F.get_dimensions(img)[1:]  # h, w
         h, w = source_size
         target_h, target_w = target_size
         ratio_h = h / target_h
@@ -333,7 +333,8 @@ class MaybeToTensor(ToTensor):
             Tensor: Converted image.
         """
         if isinstance(pic, torch.Tensor):
-            return pic
+            # scale integer tensors (e.g. uint8 from torchvision.io.decode_image) to float in [0, 1]
+            return pic if pic.is_floating_point() else F.convert_image_dtype(pic, torch.float32)
         return F.to_tensor(pic)
 
     def __repr__(self) -> str:
@@ -382,11 +383,11 @@ def image_transform(
         fill_color: int = 0,
         aug_cfg: Optional[Union[Dict[str, Any], AugmentationCfg]] = None,
 ):
-    mean = mean or OPENAI_DATASET_MEAN
+    mean = OPENAI_DATASET_MEAN if mean is None else mean
     if not isinstance(mean, (list, tuple)):
         mean = (mean,) * 3
 
-    std = std or OPENAI_DATASET_STD
+    std = OPENAI_DATASET_STD if std is None else std
     if not isinstance(std, (list, tuple)):
         std = (std,) * 3
 
@@ -443,7 +444,7 @@ def image_transform(
                 RandomResizedCrop(
                     image_size,
                     scale=aug_cfg_dict.pop('scale'),
-                    interpolation=InterpolationMode.BICUBIC,
+                    interpolation=interpolation_mode,
                 ),
                 MaybeConvertMode(),
             ]

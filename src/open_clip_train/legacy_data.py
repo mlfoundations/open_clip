@@ -114,7 +114,7 @@ def get_wds_audio_dataset_legacy(args, preprocess_audio, is_train, epoch=0, floo
 
     pipeline = wds_shard_head(args, input_shards, is_train, resampled, shared_epoch, num_shards=num_shards)
 
-    audio_ext = getattr(args, "audio_ext", "flac")
+    audio_keys = _audio_data._resolve_audio_keys(args)
     variable_text, text_pad_id, _ = _legacy_text_collate(args, tokenizer)
     audio_collate = (
         partial(
@@ -126,9 +126,9 @@ def get_wds_audio_dataset_legacy(args, preprocess_audio, is_train, epoch=0, floo
         if variable_text else _audio_data._audio_collate
     )
     pipeline.extend([
-        wds.select(_audio_data.filter_no_caption_or_no_audio),
+        wds.select(partial(_audio_data.filter_no_caption_or_no_audio, audio_keys=audio_keys)),
         wds.decode(_audio_data._decode_audio, handler=log_and_continue),
-        wds.rename(audio=audio_ext, text="json;txt;cls", keep=False),
+        wds.rename(audio=audio_keys, text="json;txt;cls", keep=False),
         wds.map_dict(
             audio=preprocess_audio,
             text=_audio_data.AudioCaptionTokenizer(tokenizer, variable=variable_text),

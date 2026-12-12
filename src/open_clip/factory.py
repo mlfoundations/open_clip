@@ -247,13 +247,13 @@ def load_state_dict(
         state_dict = checkpoint['state_dict']
     else:
         state_dict = checkpoint
-    if next(iter(state_dict.items()))[0].startswith('module'):
-        state_dict = {k[7:]: v for k, v in state_dict.items()}
+    if state_dict and next(iter(state_dict)).startswith('module.'):
+        state_dict = {k.removeprefix('module.'): v for k, v in state_dict.items()}
     return state_dict
 
 
 def load_checkpoint(
-        model: Union[CLIP, CustomTextCLIP],
+        model: torch.nn.Module,
         checkpoint_path: str,
         strict: bool = True,
         weights_only: bool = True,
@@ -275,21 +275,19 @@ def load_checkpoint(
     if 'positional_embedding' in state_dict and not hasattr(model, 'positional_embedding'):
         state_dict = convert_to_custom_text_state_dict(state_dict)
 
-    # correct if logit_scale differs in being scaler vs 1d param
-    if 'logit_scale' in state_dict and model.logit_scale.ndim != state_dict['logit_scale'].ndim:
-        state_dict['logit_scale'] = state_dict['logit_scale'].reshape(model.logit_scale.shape)
-
-    # correct if logit_bias differs in being scaler vs 1d param
-    if 'logit_bias' in state_dict and model.logit_bias.ndim != state_dict['logit_bias'].ndim:
-        state_dict['logit_bias'] = state_dict['logit_bias'].reshape(model.logit_bias.shape)
+    # correct if logit_scale / logit_bias differ in being scalar vs 1d param
+    for key in ('logit_scale', 'logit_bias'):
+        param = getattr(model, key, None)
+        if param is not None and key in state_dict and param.ndim != state_dict[key].ndim:
+            state_dict[key] = state_dict[key].reshape(param.shape)
 
     # If loading a non-SigLIP model for SigLIP training. See https://github.com/mlfoundations/open_clip/issues/712
-    if 'logit_bias' not in state_dict and model.logit_bias is not None:
-        state_dict["logit_bias"] = torch.zeros_like(state_dict["logit_scale"])
+    if 'logit_bias' not in state_dict and getattr(model, 'logit_bias', None) is not None and 'logit_scale' in state_dict:
+        state_dict['logit_bias'] = torch.zeros_like(state_dict['logit_scale'])
 
     # Certain text transformers no longer expect position_ids after transformers==4.31
     position_id_key = 'text.transformer.embeddings.position_ids'
-    if position_id_key in state_dict and not hasattr(model, position_id_key):
+    if position_id_key in state_dict and position_id_key not in model.state_dict():
         del state_dict[position_id_key]
 
     resize_pos_embed(state_dict, model)
@@ -544,6 +542,8 @@ def create_model(
                 apply_naflex_vision_config(model_cfg)
     if force_context_length is not None:
         text_cfg["context_length"] = force_context_length
+        if "multimodal_cfg" in model_cfg:
+            model_cfg["multimodal_cfg"]["context_length"] = force_context_length
 
     # Check compatibility (e.g., QuickGELU warning for tags)
     if schema is None and pretrained_cfg_for_tag:
@@ -583,6 +583,10 @@ def create_model(
         enable_default_image_weights = False  # for accurate logging
     if is_hf_text_model:
         text_cfg['hf_model_pretrained'] = enable_default_text_weights
+        if precision in ('fp16', 'pure_fp16'):
+            text_cfg.setdefault('hf_model_dtype', 'float16')
+        elif precision in ('bf16', 'pure_bf16'):
+            text_cfg.setdefault('hf_model_dtype', 'bfloat16')
     else:
         enable_default_text_weights = False  # for accurate logging
 
@@ -1023,26 +1027,13 @@ def _set_model_device_and_precision(
 ):
     if precision in ("fp16", "bf16"):
         dtype = torch.float16 if 'fp16' in precision else torch.bfloat16
-        # manual mixed precision that matches original OpenAI behaviour
-        if is_timm_model:
-            from .transformer import LayerNormFp32
-            # FIXME this is a bit janky, create timm based model in low-precision and
-            # then cast only LayerNormFp32 instances back to float32 so they don't break.
-            # Why? The convert_weights_to_lp fn only works with native models.
-            model.to(device=device, dtype=dtype)
-
-            def _convert_ln(m):
-                if isinstance(m, LayerNormFp32):
-                    m.weight.data = m.weight.data.to(torch.float32)
-                    m.bias.data = m.bias.data.to(torch.float32)
-
-            model.apply(_convert_ln)
-        else:
-            model.to(device=device)
-            convert_weights_to_lp(model, dtype=dtype)
+        # Cast before device transfer so fp32 weights are never resident on GPU.
+        convert_weights_to_lp(model, dtype=dtype)
+        model.to(device=device)
     elif precision in ("pure_fp16", "pure_bf16"):
         dtype = torch.float16 if 'fp16' in precision else torch.bfloat16
-        model.to(device=device, dtype=dtype)
+        model.to(dtype=dtype)
+        model.to(device=device)
     else:
         model.to(device=device)
 
@@ -1191,6 +1182,9 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
         )
     elif task_cls is SigLIPTask:
         options.update(dist_impl=args.loss_dist_impl, chunk_size=getattr(args, 'siglip_chunk_size', 0))
+    elif task_cls is CLAPTask and args.siglip:
+        options['loss'] = SigLipLoss(rank=args.rank, world_size=args.world_size, dist_impl=args.loss_dist_impl,
+                                     chunk_size=getattr(args, 'siglip_chunk_size', 0))
     task = (task_cls(model, dist_model, **options) if task_cls is DistillCLIPTask
             else task_cls(model, **options))
     if naflex_data_config is not None:

@@ -15,7 +15,8 @@ from open_clip_train.optim import (
     make_wd_exclude,
     wd_param_groups,
 )
-from open_clip_train.scheduler import assign_learning_rate, cosine_lr, get_learning_rate
+from open_clip_train.params import parse_args
+from open_clip_train.scheduler import assign_learning_rate, const_lr, const_lr_cooldown, cosine_lr, get_learning_rate
 
 NATIVE_MODEL = "naflexclap_test"  # CLAP with a tiny native TextTransformer text tower (hermetic)
 
@@ -132,6 +133,221 @@ def test_assign_learning_rate_flat_without_lr_scale():
     optimizer = create_optimizer(model, _cfg(text_layer_decay=None))
     assign_learning_rate(optimizer, 1e-3)
     assert all(g["lr"] == pytest.approx(1e-3) for g in optimizer.param_groups)
+
+
+def _tiny_clip(custom_text=False):
+    from open_clip.model import CLIP, CLIPTextCfg, CLIPVisionCfg, CustomTextCLIP
+
+    model_cls = CustomTextCLIP if custom_text else CLIP
+    return model_cls(
+        embed_dim=16,
+        vision_cfg=CLIPVisionCfg(layers=2, width=32, head_width=16, image_size=16, patch_size=8),
+        text_cfg=CLIPTextCfg(context_length=4, vocab_size=32, width=32, heads=2, layers=2),
+    )
+
+
+@pytest.mark.parametrize("opt,custom_text", [("adamw", False), ("timm/adamw", True)])
+def test_tower_learning_rates_compose_with_layer_decay(opt, custom_text):
+    model = _tiny_clip(custom_text)
+    model.visual.class_embedding.requires_grad_(False)
+    args = parse_args(["--text-lr", "1e-4", "--visual-lr" if custom_text else "--image-lr", "2e-4"])
+    config = OptimizerCfg(
+        opt=opt, lr=3e-4, text_lr=args.text_lr, image_lr=args.image_lr,
+        text_layer_decay=0.5, image_layer_decay=0.5,
+    )
+    optimizer = create_optimizer(model, config)
+    groups = {id(p): g for g in optimizer.param_groups for p in g["params"]}
+    assert len(groups) == sum(len(g["params"]) for g in optimizer.param_groups)
+    assert set(groups) == {id(p) for p in model.parameters() if p.requires_grad}
+
+    text = model.text if custom_text else model
+    text_block = next(text.transformer.resblocks[0].parameters())
+    expected = (
+        (text.text_projection, 1e-4),
+        (text_block, 2.5e-5),
+        (model.visual.proj, 2e-4),
+        (model.logit_scale, 3e-4),
+    )
+    assert [groups[id(p)]["lr"] for p, _ in expected] == pytest.approx([lr for _, lr in expected])
+    scheduler = cosine_lr(optimizer, 3e-4, warmup_length=2, steps=6)
+    for step, factor in ((0, 0.5), (2, 1.0), (4, 0.5)):
+        scheduler(step)
+        assert [groups[id(p)]["lr"] for p, _ in expected] == pytest.approx([factor * lr for _, lr in expected])
+
+
+@pytest.mark.parametrize("opt", ["adamw", "timm/adamw"])
+def test_audio_tower_learning_rate_and_layer_decay(opt):
+    model = open_clip.create_model(NATIVE_MODEL)
+    args = parse_args(["--audio-lr", "5e-5", "--text-lr", "1e-4"])
+    config = OptimizerCfg(
+        opt=opt, lr=2e-4, audio_lr=args.audio_lr, text_lr=args.text_lr,
+        audio_layer_decay=0.5, text_layer_decay=0.5,
+    )
+    optimizer = create_optimizer(model, config)
+    groups = {id(p): g for g in optimizer.param_groups for p in g["params"]}
+    assert len(groups) == sum(len(g["params"]) for g in optimizer.param_groups)
+    assert set(groups) == {id(p) for p in model.parameters() if p.requires_grad}
+
+    audio_proj = next(model.audio.proj.parameters())
+    audio_groups = model.audio.layer_groups()
+    audio_depth = len(audio_groups) - 1
+    first_member = audio_groups[0][1][0]
+    audio_embed = first_member if isinstance(first_member, torch.nn.Parameter) else next(first_member.parameters())
+    text_proj = model.text.text_projection
+    expected = (
+        (audio_proj, 5e-5),
+        (audio_embed, 5e-5 * (0.5 ** audio_depth)),
+        (text_proj, 1e-4),
+        (model.logit_scale, 2e-4),
+    )
+    assert [groups[id(p)]["lr"] for p, _ in expected] == pytest.approx([lr for _, lr in expected])
+
+
+def test_tower_learning_rates_proportional_cooldown_and_zero_tower():
+    # Cooldown scales proportionally with lr_scale: a lower-LR tower cools down instead of ramping up to
+    # cooldown_end_lr, and a zero-LR tower stays at 0 throughout warmup, plateau, and cooldown.
+    model = _tiny_clip()
+    optimizer = create_optimizer(
+        model,
+        OptimizerCfg(lr=1e-4, image_lr=1e-5, text_lr=0.0),
+        device=torch.device("cpu"),
+        tensorize=True,
+    )
+    groups = {id(p): g for g in optimizer.param_groups for p in g["params"]}
+    shared_lr = groups[id(model.logit_scale)]["lr"]
+    image_lr = groups[id(model.visual.proj)]["lr"]
+    text_lr = groups[id(model.text_projection)]["lr"]
+
+    const_lr(optimizer, 1e-4, warmup_length=2, steps=8)(0)
+    assert shared_lr.item() == pytest.approx(5e-5)
+    assert image_lr.item() == pytest.approx(5e-6)
+    assert text_lr.item() == 0.0
+
+    # cooldown_end_lr = 2e-5 (0.2x base lr, notably > image_lr = 1e-5): image cools 1e-5 -> 2e-6, text stays 0.
+    scheduler = const_lr_cooldown(optimizer, 1e-4, 2, 8, cooldown_steps=4, cooldown_end_lr=2e-5)
+    scheduler(6)  # midpoint (decay=0.5): 0.6x peak
+    assert shared_lr.item() == pytest.approx(6e-5)
+    assert image_lr.item() == pytest.approx(6e-6)
+    assert text_lr.item() == 0.0
+    scheduler(8)  # end (decay=0.0): 0.2x peak
+    assert shared_lr.item() == pytest.approx(2e-5)
+    assert image_lr.item() == pytest.approx(2e-6)
+    assert text_lr.item() == 0.0
+
+
+def test_tower_learning_rates_survive_optimizer_resume():
+    model = _tiny_clip()
+    config = OptimizerCfg(lr=1e-4, image_lr=2e-5, text_lr=0.0)
+    optimizer = create_optimizer(model, config)
+    resumed = create_optimizer(model, config)
+    resumed.load_state_dict(optimizer.state_dict())
+    # Changing the global base LR on resume rescales non-zero towers proportionally while keeping zero at 0.
+    const_lr(resumed, 5e-5, warmup_length=2, steps=8)(0)
+    groups = {id(p): g for g in resumed.param_groups for p in g["params"]}
+    assert groups[id(model.text_projection)]["lr"] == 0.0
+    assert groups[id(model.visual.proj)]["lr"] == pytest.approx(5e-6)
+    assert groups[id(model.logit_scale)]["lr"] == pytest.approx(2.5e-5)
+
+
+def test_tower_learning_rate_validation():
+    from open_clip_train import legacy_main
+
+    clip = _tiny_clip()
+    clap = open_clip.create_model(NATIVE_MODEL)
+    genlip = open_clip.create_model("naflexgenlip_test")
+
+    for bad in (-1e-5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="--text-lr"):
+            create_optimizer(clip, OptimizerCfg(lr=1e-4, text_lr=bad))
+        with pytest.raises(ValueError, match="--image-lr"):
+            create_optimizer(clip, OptimizerCfg(lr=1e-4, image_lr=bad))
+        with pytest.raises(ValueError, match="--audio-lr"):
+            create_optimizer(clap, OptimizerCfg(lr=1e-4, audio_lr=bad))
+
+    for bad_global in (0.0, -1e-4, float("nan"), None):
+        with pytest.raises(ValueError, match="positive --lr"):
+            create_optimizer(clip, OptimizerCfg(lr=bad_global, text_lr=1e-4))
+
+    with pytest.raises(ValueError, match="--audio-lr requires an audio tower"):
+        create_optimizer(clip, OptimizerCfg(lr=1e-4, audio_lr=1e-5))
+    with pytest.raises(ValueError, match="--image-lr requires an image tower"):
+        create_optimizer(clap, OptimizerCfg(lr=1e-4, image_lr=1e-5))
+    with pytest.raises(ValueError, match="--text-lr requires a text tower"):
+        create_optimizer(genlip, OptimizerCfg(lr=1e-4, text_lr=1e-5))
+    with pytest.raises(ValueError, match="separate image tower"):
+        create_optimizer(genlip, OptimizerCfg(lr=1e-4, image_lr=1e-5))
+
+    for flag in ("--text-lr", "--image-lr", "--audio-lr"):
+        with pytest.raises(NotImplementedError):
+            legacy_main.main([flag, "1e-5"])
+
+
+def test_deep_llrd_grouping_preserves_checkpoint_compatibility():
+    # Deep LLRD without tower LRs must keep the exact round(layer_scale, 8) bucketing so optimizer checkpoints
+    # created before per-tower LR support resume with matching param-group counts and memberships.
+    from open_clip.model import CLIP, CLIPTextCfg, CLIPVisionCfg
+
+    model = CLIP(
+        embed_dim=16,
+        vision_cfg=CLIPVisionCfg(layers=32, width=16, head_width=8, image_size=16, patch_size=8),
+        text_cfg=CLIPTextCfg(context_length=4, vocab_size=32, width=16, heads=2, layers=2),
+    )
+    # Build the legacy-style optimizer state dict with round(scale, 8) bucketing directly.
+    exclude_fn = make_wd_exclude(model)
+    scales = lr_scales_for_groups(model.visual.layer_groups(), 0.5)
+    param_scale = {}
+    for name, members in model.visual.layer_groups():
+        s = scales[name]
+        for m in members:
+            for p in ([m] if isinstance(m, torch.nn.Parameter) else m.parameters()):
+                param_scale[id(p)] = s
+    legacy_buckets = {}
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        s = param_scale.get(id(p), 1.0)
+        no_wd = exclude_fn(name, p)
+        key = (round(s, 8), no_wd)
+        if key not in legacy_buckets:
+            legacy_buckets[key] = {
+                "params": [],
+                "weight_decay": 0.0 if no_wd else 0.2,
+                "lr_scale": s,
+                "group_name": f"lr_scale={s:.4g}/{'no_wd' if no_wd else 'wd'}",
+            }
+        legacy_buckets[key]["params"].append(p)
+    legacy_groups = sorted(legacy_buckets.values(), key=lambda g: (-g["lr_scale"], g["group_name"]))
+    legacy_opt = torch.optim.AdamW(legacy_groups, lr=1e-4)
+
+    current_opt = create_optimizer(model, OptimizerCfg(lr=1e-4, image_layer_decay=0.5))
+    assert len(current_opt.param_groups) == len(legacy_opt.param_groups)
+    assert [
+        [id(p) for p in g["params"]] for g in current_opt.param_groups
+    ] == [
+        [id(p) for p in g["params"]] for g in legacy_opt.param_groups
+    ]
+    current_opt.load_state_dict(legacy_opt.state_dict())
+
+
+def test_zero_tower_lr_stays_separate_from_deep_decayed_tower():
+    # A deeply decayed non-zero tower (where round(layer_scale, 8) == 0.0) must never share a param group
+    # with a zero-LR tower.
+    from open_clip.model import CLIP, CLIPTextCfg, CLIPVisionCfg
+
+    model = CLIP(
+        embed_dim=16,
+        vision_cfg=CLIPVisionCfg(layers=32, width=16, head_width=8, image_size=16, patch_size=8),
+        text_cfg=CLIPTextCfg(context_length=4, vocab_size=32, width=16, heads=2, layers=2),
+    )
+    opt = create_optimizer(
+        model, OptimizerCfg(lr=1e-4, image_lr=1e-5, image_layer_decay=0.5, text_lr=0.0),
+    )
+    groups = {id(p): g for g in opt.param_groups for p in g["params"]}
+    assert groups[id(model.text_projection)]["lr"] == 0.0
+    assert groups[id(model.token_embedding.weight)]["lr"] == 0.0
+    # Deepest image layer (depth 32, 0.5**32 ~ 2.3e-10) stays strictly positive and in its own group.
+    assert groups[id(model.visual.conv1.weight)]["lr"] > 0.0
+    assert groups[id(model.visual.conv1.weight)] is not groups[id(model.token_embedding.weight)]
 
 
 # ---- HF text tower: pooler placement policy must be consistent across lock and decay ----
@@ -263,6 +479,16 @@ def test_resnet_layer_groups_partial_lock():
     model.lock_image_tower(unlocked_groups=1)
     assert any(p.requires_grad for p in model.visual.attnpool.parameters())
     assert all(not p.requires_grad for p in model.visual.layer1.parameters())
+
+
+def test_resnet_lock_freezes_bn_stats():
+    from open_clip.utils import FrozenBatchNorm2d
+
+    model = open_clip.create_model("RN50")
+    model.lock_image_tower(unlocked_groups=0, freeze_bn_stats=True)
+    bns = [m for m in model.visual.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+    assert not bns  # stem bn1-3 included, not just the BNs inside the residual stages
+    assert isinstance(model.visual.bn1, FrozenBatchNorm2d)
 
 
 def test_timm_adapter_is_head():

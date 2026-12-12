@@ -9,6 +9,7 @@ NaFlex batching) rather than the file-decode backend. The mel transform is still
 import io
 import os
 import tarfile
+from functools import partial
 
 import pytest
 import torch
@@ -23,6 +24,7 @@ from open_clip.audio.naflex_audio import AudioNaFlexTransformFactory
 from open_clip.audio.transform import audio_transform_v2
 from open_clip.naflex_config import NaFlexDataConfig
 from open_clip_train.audio_data import get_wds_audio_dataset
+from open_clip_train.legacy_data import get_wds_audio_dataset_legacy
 from open_clip_train.params import parse_args
 
 SR = 48000
@@ -81,6 +83,29 @@ def _base_args(shard, num_samples=12, batch_size=4):
     args.audio_ext = "wav"
     args.distributed = False
     return args
+
+
+@pytest.mark.parametrize(
+    "builder", [partial(get_wds_audio_dataset, model_traits=CLAP_TRAITS), get_wds_audio_dataset_legacy],
+    ids=["current", "legacy"],
+)
+@pytest.mark.parametrize("audio_ext,expected", [("wav", 1), ("wav;flac", 2), ("wav; flac;", 2)])
+def test_eval_skips_unselected_audio_members(tmp_path, builder, audio_ext, expected):
+    shard = tmp_path / "mixed.tar"
+    with tarfile.open(shard, "w") as tar:
+        for i, ext in enumerate(("flac", "wav", "ogg")):
+            for suffix, payload in ((ext, b"audio"), ("txt", b"caption")):
+                member = tarfile.TarInfo(f"{i}.{suffix}")
+                member.size = len(payload)
+                tar.addfile(member, io.BytesIO(payload))
+
+    args = _base_args(shard)
+    args.val_data = str(shard)
+    args.audio_ext = audio_ext
+    preprocess = audio_transform_v2(CLIPAudioCfg(clip_samples=SR, sample_rate=SR), is_train=False)
+    info = builder(args, preprocess, is_train=False, tokenizer=util_test.VariableTokenizer())
+
+    assert sum(len(batch["text"]) for batch in info.dataloader) == expected
 
 
 def test_get_wds_audio_dataset_clap_waveform():
