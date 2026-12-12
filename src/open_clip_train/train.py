@@ -210,11 +210,12 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
                 else:
                     accum_features[key] = [val]
 
-        accum_batches.append(batch)
+            accum_batches.append(batch)
+            if len(accum_batches) < args.accum_freq:
+                # FIXME this makes data time logging unreliable when accumulating
+                return None
 
-    if len(accum_batches) < args.accum_freq:
-        # FIXME this makes data time logging unreliable when accumulating
-        return None
+            shared_inputs = task.accum_shared_inputs(accum_batches)
 
     # Now, ready to take gradients for the last accum_freq batches.
     # Re-do the forward pass for those batches, and use the cached features from the other batches as negatives.
@@ -252,6 +253,7 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
                     key: accumulated[:j] + [model_out[key]] + accumulated[j + 1:]
                     for key, accumulated in accum_features.items()
                 })
+                inputs.update(shared_inputs)
 
                 losses, report = task.compute_accum_loss(inputs, inputs_no_accum, accum_batches)
                 del inputs

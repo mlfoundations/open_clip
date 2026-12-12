@@ -234,10 +234,6 @@ def main(args):
 
     dist_model = None
     args.distill = args.distill_model is not None and args.distill_pretrained is not None
-    if args.distill:
-        #FIXME: support distillation with grad accum.
-        assert args.accum_freq == 1
-        # generative (CoCa / MaMMUT / GenLIP / GenLAP) students are rejected in apply_model_traits, post-creation
 
     if isinstance(args.force_image_size, (tuple, list)) and len(args.force_image_size) == 1:
         # arg is nargs, single (square) image size list -> int

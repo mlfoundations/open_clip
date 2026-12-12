@@ -1,4 +1,4 @@
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -49,6 +49,14 @@ class DistillCLIPTask(ImageTextTask):
         super().train(mode)
         self.teacher.eval()
         return self
+
+    def accum_shared_inputs(self, accum_batches: List[Dict]) -> Dict[str, torch.Tensor]:
+        # Run the frozen teacher once per microbatch. Its scale and bias apply to the whole window.
+        outputs = [self.teacher(**self.model_inputs(batch)) for batch in accum_batches]
+        return {
+            f'dist_{key}': value if key in ('logit_scale', 'logit_bias') else torch.cat([out[key] for out in outputs])
+            for key, value in outputs[0].items()
+        }
 
     def training_forward(self, batch: Dict[str, torch.Tensor]) -> Tuple[Dict, Dict]:
         inputs = self.model_inputs(batch)
