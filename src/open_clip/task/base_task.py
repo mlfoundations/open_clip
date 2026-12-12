@@ -489,6 +489,10 @@ class TrainingTask(nn.Module):
         """
         return {key: source[key] for key in ("logit_scale", "logit_bias") if key in source}
 
+    def accum_shared_inputs(self, accum_batches: List[Dict]) -> Dict[str, torch.Tensor]:
+        """Build loss inputs shared by all replays, once per accumulation window under no_grad and autocast."""
+        return {}
+
     def concat_accum_features(self, features: Dict[str, List[torch.Tensor]]) -> Dict[str, torch.Tensor]:
         """Combine cached and live microbatch outputs; override for outputs with variable sequence lengths."""
         return {key: torch.cat(values) for key, values in features.items()}

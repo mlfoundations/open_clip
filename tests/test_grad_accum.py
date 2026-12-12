@@ -16,7 +16,7 @@ import torch
 from open_clip.model import CLIP
 from open_clip.coca_model import CoCa
 from open_clip.mammut_model import MaMMUT
-from open_clip.task import CLIPTask, CoCaTask
+from open_clip.task import CLIPTask, CoCaTask, DistillCLIPTask
 from open_clip_train.loss import create_loss_from_args
 from open_clip_train.train import _train_step_eager, make_loss_scale_fn
 
@@ -95,6 +95,57 @@ def test_grad_accum_matches_full_batch():
         assert torch.allclose(g_accum, g_full, rtol=1e-9, atol=1e-12), (
             f'{name}: accumulated gradient diverges from full-batch gradient (norm ratio {ratio:.4f})'
         )
+
+
+@pytest.mark.parametrize('bias', [None, -1.0])
+def test_distill_grad_accum_matches_full_batch(bias):
+    _, student = _tiny_task()
+    teacher = CLIP(
+        embed_dim=16,
+        vision_cfg=dict(image_size=32, layers=1, width=64, patch_size=16),
+        text_cfg=dict(context_length=8, vocab_size=64, width=32, heads=2, layers=1),
+        init_logit_scale=1.0, init_logit_bias=bias, nonscalar_logit_scale=bias is not None, output_dict=True,
+    ).double()
+    task = DistillCLIPTask(student, teacher, verbose=False).train()
+    optimizer = torch.optim.SGD(student.parameters(), lr=0.0)
+    full = {
+        'image': torch.randn(5, 3, 32, 32, dtype=torch.float64),
+        'text': torch.randint(1, 60, (5, 8)),
+        'text_valid': torch.ones(5, 8, dtype=torch.bool),
+    }
+    expected, _ = task(full)
+    expected['loss'].backward()
+    grads = _grads(student)
+    optimizer.zero_grad()
+
+    calls = []
+
+    def record_teacher(module, args, output):
+        calls.append((output['image_features'].shape[0], torch.is_grad_enabled()))
+
+    def check_teacher_scalars(module, args, kwargs):
+        # A constant bias cancels in softmax, so comparing the losses alone cannot check it.
+        torch.testing.assert_close(kwargs.get('dist_logit_bias'), teacher.logit_bias)
+        torch.testing.assert_close(kwargs['dist_logit_scale'], teacher.logit_scale.exp())
+
+    teacher.register_forward_hook(record_teacher)
+    task.loss.register_forward_pre_hook(check_teacher_scalars, with_kwargs=True)
+    state = ([], {})
+    for start, end in [(0, 2), (2, 3), (3, 5)]:
+        batch = {k: v[start:end] for k, v in full.items()}
+        result = _train_step_eager(
+            task, batch, state, optimizer, scaler=None,
+            autocast=contextlib.nullcontext, args=_make_args(accum_freq=3),
+        )
+
+    losses, report, count, next_state = result
+    assert count == 5
+    assert next_state == ([], {})
+    assert calls == [(2, False), (1, False), (2, False)]
+    assert all(p.grad is None for p in teacher.parameters())
+    assert set(report) == {'logit_scale'}
+    torch.testing.assert_close(losses, expected)
+    torch.testing.assert_close(_grads(student), grads, rtol=1e-9, atol=1e-12)
 
 
 def test_grad_accum_no_accum_path_unchanged():

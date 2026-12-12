@@ -605,6 +605,7 @@ python -m open_clip_train.main \
 
 You can distill from a pre-trained by using `--distill-model` and `--distill-pretrained` to specify the model you'd like to distill from.
 For instance, to distill from OpenAI ViT-L/14 use `--distill-model ViT-L-14 --distill-pretrained openai`.
+With `--accum-freq k`, the default trainer runs the frozen teacher once per microbatch and reuses its features to compute the distillation loss over the effective batch.
 
 ### Gradient accumulation
 
