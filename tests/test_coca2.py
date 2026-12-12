@@ -28,6 +28,7 @@ def _tiny_coca(attentional_pool=True, seed=0, cast_dtype=None, **text_over):
     kw = {k: dict(v) if isinstance(v, dict) else v for k, v in TINY_KW.items()}
     kw['vision_cfg']['attentional_pool'] = attentional_pool
     kw['text_cfg'].update(text_over)
+    kw["multimodal_cfg"]["context_length"] = kw["text_cfg"]["context_length"]
     torch.manual_seed(seed)
     return CoCa(**kw, cast_dtype=cast_dtype)
 
@@ -174,6 +175,22 @@ def test_coca2_config():
 def test_coca_force_context_length_applies_to_decoder():
     model = open_clip.create_model('coca_ViT-B-32', force_context_length=80)
     assert model.context_length == model.text_decoder.context_length == 80
+
+
+@pytest.mark.parametrize("context_length", [8, 32])
+def test_coca_checkpoint_resize_preserves_cls_position(tmp_path, context_length):
+    state = _tiny_coca().state_dict()
+    pos = state["text.positional_embedding"]
+    pos[:-1].zero_()
+    pos[-1].fill_(1)
+    checkpoint = tmp_path / "coca.pt"
+    torch.save(state, checkpoint)
+
+    model = _tiny_coca(context_length=context_length)
+    open_clip.load_checkpoint(model, checkpoint)
+    resized = model.text.positional_embedding
+    assert torch.equal(resized[-1], pos[-1])
+    assert torch.count_nonzero(resized[:-1]) == 0
 
 
 def test_multimodal_transformer_calls_init_parameters_from_constructor(monkeypatch):
