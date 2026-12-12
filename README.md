@@ -269,6 +269,11 @@ python -m open_clip_train.main \
 Note: `imagenet-val` is the path to the *validation* set of ImageNet for zero-shot evaluation, not the training set!
 You can remove this argument if you do not want to perform zero-shot evaluation on ImageNet throughout training. Note that the `val` folder should contain subfolders. If it does not, please use [this script](https://raw.githubusercontent.com/soumith/imagenetloader.torch/master/valprep.sh).
 
+For a validation CSV with several captions per image, set `--val-csv-image-id-key filepath`
+(or use another column shared by rows for the same image). Retrieval uses the first
+image embedding for each ID and ranks the best matching caption for image-to-text.
+Each caption is still a separate text-to-image query. The validation loss is unchanged.
+
 ### Learning rates for fine-tuning
 
 Set `--text-lr`, `--image-lr` (`--visual-lr`), or `--audio-lr` in `open_clip_train.main` to override the base
