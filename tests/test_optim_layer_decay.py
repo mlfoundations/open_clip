@@ -779,3 +779,36 @@ def test_create_optimizer_image_decay(opt):
     assert text_scales == {1.0}
     img_scales = [id_scale[id(p)] for n, p in model.named_parameters() if n.startswith("visual.") and p.requires_grad]
     assert min(img_scales) < 1.0 and max(img_scales) == 1.0
+
+
+def _tiny_hf_config(arch):
+    from transformers import M2M100Config, ModernBertConfig, MT5Config
+
+    if arch == "mt5":
+        return MT5Config(d_model=32, d_ff=64, num_layers=2, num_heads=2, vocab_size=128, relative_attention_num_buckets=8)
+    if arch == "m2m_100":
+        return M2M100Config(
+            d_model=32, encoder_layers=2, decoder_layers=2, encoder_attention_heads=2, decoder_attention_heads=2,
+            encoder_ffn_dim=64, decoder_ffn_dim=64, vocab_size=128, max_position_embeddings=64,
+        )
+    return ModernBertConfig(
+        hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, vocab_size=128,
+        max_position_embeddings=64, pad_token_id=0, bos_token_id=1, eos_token_id=2,
+    )
+
+
+@pytest.mark.parametrize("arch", ["mt5", "m2m_100", "modernbert"])
+def test_hf_layer_groups_cover_final_norm(arch):
+    # mT5 / NLLB (m2m_100) / ModernBERT encoders end in a final norm after the last layer; it must belong to a
+    # group so --lock-text freezes it and layer-wise LR decay scales it like the native tower's ln_final.
+    pytest.importorskip("transformers")
+    from open_clip.hf_model import HFTextEncoder
+
+    enc = HFTextEncoder(arch, 16, config=_tiny_hf_config(arch), pooler_type="mean_pooler", proj_type="linear")
+    groups = enc.layer_groups()
+    grouped = [id(p) for _, members in groups for m in members for p in m.parameters()]
+    assert len(grouped) == len(set(grouped))
+    assert [n for n, p in enc.named_parameters() if id(p) not in set(grouped)] == []
+
+    enc.lock(unlocked_layers=0, freeze_layer_norm=True)
+    assert [n for n, p in enc.named_parameters() if p.requires_grad] == []
