@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .attention import AttnBackendArg, parse_attn_backend_cfg, resolve_attn_backend
 from .model_traits import CLAP_TRAITS
 from .audio.config import CLIPAudioCfg
 from .model import CLIPTextCfg, _build_text_tower, _compute_logits
@@ -60,6 +61,43 @@ class CLAP(nn.Module):
     def set_grad_checkpointing(self, enable: bool = True, impl: str = 'inline'):
         self.audio.set_grad_checkpointing(enable, impl=impl)
         self.text.set_grad_checkpointing(enable, impl=impl)
+
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        cfg = parse_attn_backend_cfg(backend)
+        if cfg is None:
+            return
+        if cfg.vision is not None:
+            raise ValueError("attn_backend['vision'] is not supported by CLAP (use 'audio').")
+        if cfg.cross is not None:
+            raise ValueError("attn_backend['cross'] is not supported by CLAP.")
+
+        applied = False
+        if cfg.audio is not None:
+            self.audio.set_attn_backend(cfg.audio)
+            applied = True
+        elif cfg.default is not None and self.audio.supports_attn_backend(cfg.default):
+            self.audio.set_attn_backend(cfg.default)
+            applied = True
+
+        if cfg.self is not None:
+            if hasattr(self.text, 'set_attn_backend'):
+                self.text.set_attn_backend(cfg.self)
+                applied = True
+            else:
+                raise ValueError(
+                    f"attn_backend['self']={cfg.self!r} is not supported by {type(self.text).__name__}."
+                )
+        elif cfg.default is not None and hasattr(self.text, 'set_attn_backend'):
+            self.text.set_attn_backend(cfg.default)
+            applied = True
+
+        if (
+            not applied
+            and cfg.default is not None
+            and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
+            and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
+        ):
+            raise ValueError(f"attn_backend={cfg.default!r} is not supported by any tower on this CLAP model.")
 
     def no_weight_decay(self):
         no_wd = set()

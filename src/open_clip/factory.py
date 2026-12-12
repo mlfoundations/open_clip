@@ -12,7 +12,14 @@ from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 
+from .attention import (
+    AttnBackendArg,
+    PREFIX_LM_ATTN_BACKENDS,
+    parse_attn_backend_cfg,
+    resolve_attn_backend,
+)
 from .convert import convert_state_dict
+from .timm_model import _timm_model_supports_attn_backend
 from .model import CLIP, CustomTextCLIP, convert_weights_to_lp, convert_to_custom_text_state_dict,\
     resize_pos_embed, get_cast_dtype, resize_text_pos_embed, set_model_preprocess_cfg
 from .clap_model import CLAP
@@ -321,6 +328,142 @@ def _find_checkpoint_in_dir(dir_path: Path) -> Optional[str]:
     return str(chosen)
 
 
+def _apply_attn_backend_overrides(
+        model_cfg: Dict[str, Any],
+        attn_backend: Optional[AttnBackendArg] = None,
+) -> None:
+    """Apply global and/or per-role attention backend overrides onto ``model_cfg`` in place.
+
+    Called after ``force_naflex_vision`` so converted vision towers are already timm ``NaFlexVit`` configs.
+    Explicit per-role keys (``vision``, ``audio``, ``self``, ``cross``) take precedence and validate
+    strictly against the target role; ``default`` (or a bare string) is applied capability-filtered to
+    every tower/decoder that supports the requested backend, raising only if nothing on the model
+    supports it.
+    """
+    cfg = parse_attn_backend_cfg(attn_backend)
+    if cfg is None:
+        return
+
+    family = traits_from_config(model_cfg).family
+    vision_cfg = model_cfg.get('vision_cfg')
+    audio_cfg = model_cfg.get('audio_cfg')
+    text_cfg = model_cfg.get('text_cfg')
+    multimodal_cfg = model_cfg.get('multimodal_cfg')
+    has_modern_text = isinstance(text_cfg, dict) and text_cfg.get('text_arch') == 'modern'
+    has_modern_multimodal = isinstance(multimodal_cfg, dict) and multimodal_cfg.get('text_arch') == 'modern'
+
+    # Explicit per-role overrides (strict)
+    if cfg.vision is not None:
+        if family in (ModelFamily.GENLIP, ModelFamily.GENLAP, ModelFamily.CLAP) or not isinstance(vision_cfg, dict):
+            raise ValueError(
+                f"attn_backend['vision'] is only valid for models with a vision tower "
+                f"(got {family.value}; use 'self' for GenLIP/GenLAP or 'audio' for CLAP)."
+            )
+        vision_cfg['attn_backend'] = cfg.vision
+
+    if cfg.audio is not None:
+        if family is not ModelFamily.CLAP or not isinstance(audio_cfg, dict):
+            raise ValueError(
+                f"attn_backend['audio'] is only valid for CLAP audio models "
+                f"(got {family.value}; use 'self' for GenLAP)."
+            )
+        audio_cfg['attn_backend'] = cfg.audio
+
+    if cfg.self is not None:
+        if family is ModelFamily.GENLIP:
+            model_cfg['genlip_cfg']['attn_backend'] = cfg.self
+        elif family is ModelFamily.GENLAP:
+            model_cfg['genlap_cfg']['attn_backend'] = cfg.self
+        elif family is ModelFamily.MAMMUT:
+            if has_modern_multimodal:
+                multimodal_cfg['attn_backend'] = cfg.self
+            elif resolve_attn_backend(cfg.self) in ('varlen', 'flex'):
+                raise ValueError(
+                    f"attn_backend['self']={cfg.self!r} for MaMMUT requires a modern decoder "
+                    "(multimodal_cfg.text_arch='modern')."
+                )
+        else:
+            applied_self = False
+            if has_modern_text:
+                text_cfg['attn_backend'] = cfg.self
+                applied_self = True
+            if family is ModelFamily.COCA and has_modern_multimodal:
+                multimodal_cfg['attn_backend'] = cfg.self
+                applied_self = True
+            if not applied_self and resolve_attn_backend(cfg.self) in ('varlen', 'flex'):
+                raise ValueError(
+                    f"attn_backend['self']={cfg.self!r} requires GenLIP/GenLAP or a modern text "
+                    "tower/decoder (text_arch='modern')."
+                )
+
+    if cfg.cross is not None:
+        if family not in (ModelFamily.MAMMUT, ModelFamily.COCA) or not isinstance(multimodal_cfg, dict):
+            raise ValueError(
+                f"attn_backend['cross'] is only valid for MaMMUT and CoCa models (got {family.value})."
+            )
+        multimodal_cfg['cross_attn_backend'] = cfg.cross
+
+    # Global default: capability-filtered across every applicable role not explicitly overridden
+    if cfg.default is None:
+        return
+
+    resolved_default = resolve_attn_backend(cfg.default)
+    applied = False
+    if family is ModelFamily.GENLIP:
+        if cfg.self is None and resolved_default in PREFIX_LM_ATTN_BACKENDS:
+            model_cfg['genlip_cfg']['attn_backend'] = cfg.default
+            applied = True
+    elif family is ModelFamily.GENLAP:
+        if cfg.self is None and resolved_default in PREFIX_LM_ATTN_BACKENDS:
+            model_cfg['genlap_cfg']['attn_backend'] = cfg.default
+            applied = True
+    else:
+        if (
+            cfg.vision is None
+            and isinstance(vision_cfg, dict)
+            and vision_cfg.get('timm_model_name')
+            and _timm_model_supports_attn_backend(
+                vision_cfg['timm_model_name'],
+                vision_cfg.get('timm_model_kwargs'),
+                backend=cfg.default,
+                drop_path=vision_cfg.get('timm_drop_path'),
+            )
+        ):
+            vision_cfg['attn_backend'] = cfg.default
+            applied = True
+        if (
+            cfg.audio is None
+            and isinstance(audio_cfg, dict)
+            and str(audio_cfg.get('model_type', '')).lower() == 'naflexvit'
+            and _timm_model_supports_attn_backend(
+                'naflexvit',
+                audio_cfg.get('naflexvit_cfg'),
+                backend=cfg.default,
+            )
+        ):
+            audio_cfg['attn_backend'] = cfg.default
+            applied = True
+        if cfg.self is None and has_modern_text:
+            text_cfg['attn_backend'] = cfg.default
+            applied = True
+        if family in (ModelFamily.MAMMUT, ModelFamily.COCA) and isinstance(multimodal_cfg, dict):
+            if cfg.cross is None:
+                multimodal_cfg['cross_attn_backend'] = cfg.default
+                applied = True
+            if cfg.self is None and has_modern_multimodal:
+                multimodal_cfg['attn_backend'] = cfg.default
+                applied = True
+
+    if (
+        not applied
+        and resolved_default in ('varlen', 'flex')
+        and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
+    ):
+        raise ValueError(
+            f"attn_backend={cfg.default!r} has no supported tower or decoder on this {family.value} model."
+        )
+
+
 def create_model(
         model_name: str, # Can contain schemas 'hf-hub:' or 'local-dir:'
         pretrained: Optional[str] = None, # Used ONLY if model_name has NO schema
@@ -344,6 +487,8 @@ def create_model(
         output_dict: Optional[bool] = None,
         require_pretrained: bool = False,
         weights_only: bool = True,
+        *,
+        attn_backend: Optional[AttnBackendArg] = None,
         **model_kwargs,
 ) -> torch.nn.Module:
     """
@@ -544,6 +689,7 @@ def create_model(
         text_cfg["context_length"] = force_context_length
         if "multimodal_cfg" in model_cfg:
             model_cfg["multimodal_cfg"]["context_length"] = force_context_length
+    _apply_attn_backend_overrides(model_cfg, attn_backend=attn_backend)
 
     # Check compatibility (e.g., QuickGELU warning for tags)
     if schema is None and pretrained_cfg_for_tag:
@@ -1166,8 +1312,11 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
 
     options = {} if task_cls in (GenLipTask, GenLapTask) else dict(rank=args.rank, world_size=args.world_size)
     if task_cls in (CLIPTask, CLAPTask, DistillCLIPTask, CoCaTask):
-        options.update(local_loss=args.local_loss, gather_with_grad=args.gather_with_grad,
-                       cache_labels=_use_loss_label_cache(args))
+        options.update(
+            local_loss=args.local_loss,
+            gather_with_grad=args.gather_with_grad,
+            cache_labels=_use_loss_label_cache(args),
+        )
     if task_cls in (CoCaTask, GenLipTask, GenLapTask):
         options.update(
             caption_z_loss_weight=getattr(args, 'caption_z_loss_weight', 0.0),
@@ -1183,8 +1332,12 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
     elif task_cls is SigLIPTask:
         options.update(dist_impl=args.loss_dist_impl, chunk_size=getattr(args, 'siglip_chunk_size', 0))
     elif task_cls is CLAPTask and args.siglip:
-        options['loss'] = SigLipLoss(rank=args.rank, world_size=args.world_size, dist_impl=args.loss_dist_impl,
-                                     chunk_size=getattr(args, 'siglip_chunk_size', 0))
+        options['loss'] = SigLipLoss(
+            rank=args.rank,
+            world_size=args.world_size,
+            dist_impl=args.loss_dist_impl,
+            chunk_size=getattr(args, 'siglip_chunk_size', 0),
+        )
     task = (task_cls(model, dist_model, **options) if task_cls is DistillCLIPTask
             else task_cls(model, **options))
     if naflex_data_config is not None:
@@ -1269,6 +1422,8 @@ def create_model_and_transforms(
         cache_dir: Optional[str] = None,
         output_dict: Optional[bool] = None,
         weights_only: bool = True,
+        *,
+        attn_backend: Optional[AttnBackendArg] = None,
         **model_kwargs,
 ):
     """
@@ -1376,6 +1531,7 @@ def create_model_and_transforms(
         cache_dir=cache_dir,
         output_dict=output_dict,
         weights_only=weights_only,
+        attn_backend=attn_backend,
         **model_kwargs,
     )
 
@@ -1403,6 +1559,8 @@ def create_model_from_pretrained(
         cache_dir: Optional[str] = None,
         audio_aug_cfg: Optional[Any] = None,
         weights_only: bool = True,
+        *,
+        attn_backend: Optional[AttnBackendArg] = None,
         **model_kwargs,
 ):
     """
@@ -1499,6 +1657,7 @@ def create_model_from_pretrained(
         cache_dir=cache_dir,
         require_pretrained=True,
         weights_only=weights_only,
+        attn_backend=attn_backend,
         **model_kwargs,
     )
 

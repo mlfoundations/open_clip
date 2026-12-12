@@ -19,7 +19,79 @@ try:
 except ImportError:
     timm = None
 
+from .attention import resolve_attn_backend
 from .utils import freeze_batch_norm_2d
+
+
+_TIMM_ATTN_BACKEND_MODULES = ('naflexvit', 'vision_transformer', 'eva')
+
+
+def _timm_model_supports_attn_backend(
+        model_name: str,
+        model_kwargs: Optional[dict] = None,
+        backend: Optional[str] = None,
+        drop_path: Optional[float] = None,
+) -> bool:
+    if timm is None:
+        return False
+    kwargs = model_kwargs or {}
+    is_naflex = model_name.startswith('naflexvit') or bool(kwargs.get('use_naflex', False))
+    if backend is None:
+        if is_naflex:
+            return True
+        try:
+            from timm.models import is_model_in_modules
+            return is_model_in_modules(model_name, _TIMM_ATTN_BACKEND_MODULES)
+        except Exception:
+            return False
+
+    resolved = resolve_attn_backend(backend)
+    if resolved in ('eager', 'sdpa'):
+        return True
+    if not hasattr(timm.layers, 'AttentionFlex'):
+        return False
+    ad = kwargs.get('attn_drop_rate', 0.0)
+    if ad and ad > 0.0:
+        return False
+    if resolved == 'varlen':
+        if not is_naflex:
+            return False
+        dp = kwargs.get('drop_path_rate', drop_path)
+        if dp and dp > 0.0:
+            return False
+        return True
+    # resolved == 'flex'
+    if is_naflex:
+        return True
+    try:
+        from timm.models import is_model_in_modules
+        return is_model_in_modules(model_name, _TIMM_ATTN_BACKEND_MODULES)
+    except Exception:
+        return False
+
+
+def _timm_trunk_supports_attn_backend(trunk: nn.Module, backend: Optional[str]) -> bool:
+    resolved = resolve_attn_backend(backend)
+    if resolved in ('eager', 'sdpa'):
+        return True
+    if not hasattr(trunk, 'set_attn_backend'):
+        return False
+    blocks = getattr(trunk, 'blocks', None)
+    if blocks is None:
+        return False
+    flex_blocks = [m for m in blocks.modules() if hasattr(m, 'set_attn_backend')]
+    if not flex_blocks:
+        return False
+    if any(getattr(getattr(m, 'attn_drop', None), 'p', 0.0) > 0.0 for m in flex_blocks):
+        return False
+    if hasattr(trunk, '_validate_attn_backend'):
+        try:
+            trunk._validate_attn_backend(resolved)
+        except ValueError:
+            return False
+        return True
+    # Dense timm ViT / EVA trunks support 'flex' (when built with AttentionFlex) but not 'varlen'
+    return resolved == 'flex'
 
 
 class TimmModel(nn.Module):
@@ -40,6 +112,7 @@ class TimmModel(nn.Module):
             pretrained: bool = False,
             model_kwargs: Optional[dict] = None,
             output_tokens: bool = False,
+            attn_backend: Optional[str] = None,
     ):
         super().__init__()
         if timm is None:
@@ -58,6 +131,27 @@ class TimmModel(nn.Module):
             timm_kwargs['patch_drop_rate'] = patch_drop
         if model_kwargs:
             timm_kwargs.update(model_kwargs)
+        legacy_timm_attn_backend = None
+        if attn_backend is not None:
+            timm_kwargs['attn_backend'] = attn_backend
+        if timm_kwargs.get('attn_backend') is not None:
+            resolved_backend = resolve_attn_backend(timm_kwargs['attn_backend'])
+            if not hasattr(timm.layers, 'AttentionFlex'):
+                if resolved_backend in ('varlen', 'flex'):
+                    raise RuntimeError(
+                        f"attn_backend={resolved_backend!r} requires a timm version with "
+                        "AttentionFlex / attn_backend support."
+                    )
+                timm_kwargs.pop('attn_backend', None)
+                legacy_timm_attn_backend = resolved_backend
+            elif not _timm_model_supports_attn_backend(model_name, timm_kwargs):
+                if resolved_backend in ('varlen', 'flex'):
+                    raise ValueError(
+                        f"attn_backend={resolved_backend!r} is not supported for timm model {model_name!r} "
+                        "(supported timm families: naflexvit, vision_transformer, eva)."
+                    )
+                timm_kwargs.pop('attn_backend', None)
+                legacy_timm_attn_backend = resolved_backend
 
         custom_pool = pool in ('abs_attn', 'rot_attn')
         if output_tokens and custom_pool:
@@ -113,6 +207,10 @@ class TimmModel(nn.Module):
             head_layers['mlp'] = Mlp(prev_chs, 2 * embed_dim, embed_dim, drop=(drop, 0), bias=(True, proj_bias))
 
         self.head = nn.Sequential(head_layers)
+        if legacy_timm_attn_backend is not None:
+            for m in self.trunk.modules():
+                if hasattr(m, 'fused_attn'):
+                    m.fused_attn = legacy_timm_attn_backend != 'eager'
 
     def layer_groups(self, pooler_in_head: bool = True):
         """Ordered, complete partition into named ``(name, [members])`` groups, input -> output, shared by ``lock``
@@ -181,6 +279,24 @@ class TimmModel(nn.Module):
         except Exception as e:
             _logger.warning('grad checkpointing not supported for this timm image tower, continuing without...')
 
+    def supports_attn_backend(self, backend: Optional[str]) -> bool:
+        """True if the underlying timm trunk can switch to ``backend`` at runtime."""
+        return _timm_trunk_supports_attn_backend(self.trunk, backend)
+
+    def set_attn_backend(self, backend: Optional[str] = None) -> None:
+        """Switch attention backend on the underlying timm trunk."""
+        if hasattr(self.trunk, 'set_attn_backend'):
+            self.trunk.set_attn_backend(backend)
+            return
+        resolved = resolve_attn_backend(backend)
+        if resolved in ('varlen', 'flex'):
+            raise ValueError(
+                f"attn_backend={resolved!r} is not supported by timm trunk {type(self.trunk).__name__}."
+            )
+        for m in self.trunk.modules():
+            if hasattr(m, 'fused_attn'):
+                m.fused_attn = resolved != 'eager'
+
     def forward_intermediates(
             self,
             x: torch.Tensor,
@@ -207,14 +323,14 @@ class TimmModel(nn.Module):
         if output_extra_tokens:
             extra_args['return_prefix_tokens'] = True
         trunk_output = self.trunk.forward_intermediates(
-                x,
-                indices=indices,
-                intermediates_only=intermediates_only,
-                norm=normalize_intermediates,
-                stop_early=stop_early,
-                output_fmt=output_fmt,
-                **extra_args,
-            )
+            x,
+            indices=indices,
+            intermediates_only=intermediates_only,
+            norm=normalize_intermediates,
+            stop_early=stop_early,
+            output_fmt=output_fmt,
+            **extra_args,
+        )
 
         return_dict = {}
         intermediates = trunk_output if intermediates_only else trunk_output[1]

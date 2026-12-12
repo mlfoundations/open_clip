@@ -6,6 +6,9 @@ from torch.nn import functional as F
 import numpy as np
 from dataclasses import dataclass
 
+from .attention import AttnBackendArg, parse_attn_backend_cfg, resolve_attn_backend
+from .loss import fused_caption_loss
+from .model import CLIPTextCfg, CLIPVisionCfg, _build_vision_tower, _build_text_tower, _forward_tower_intermediates
 from .model_traits import COCA_TRAITS
 from .transformer import (
     AttentionalPooler,
@@ -15,8 +18,6 @@ from .transformer import (
     ModernMultimodalTransformer,
     MultimodalTransformer,
 )
-from .loss import fused_caption_loss
-from .model import CLIPTextCfg, CLIPVisionCfg, _build_vision_tower, _build_text_tower, _forward_tower_intermediates
 
 
 @dataclass
@@ -32,6 +33,8 @@ class MultimodalCfg(CLIPTextCfg):
     pool_type: str = 'avg'  # contrastive pool: 'avg' masked mean excl pads | 'avg_all' mean incl pads (legacy)
     proj_type: str = 'none'  # contrastive text projection; 'none' (paper/legacy) requires embed_dim == width
     tie_lm_head: bool = False  # share lm_head weight with token_embedding (modern decoder only)
+    # Cross-attention backend over padded context tokens ('auto', 'eager', 'sdpa', 'varlen', 'flex').
+    cross_attn_backend: Optional[str] = None
 
 
 def _build_text_decoder_tower(
@@ -61,6 +64,7 @@ def _build_text_decoder_tower(
         output_dim=embed_dim,
         act_layer=act_layer,
         norm_layer=norm_layer,
+        cross_attn_backend=multimodal_cfg.cross_attn_backend,
     )
 
     return decoder
@@ -204,6 +208,7 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
                 n_head=vision_cfg.attn_pooler_heads,
                 n_queries=vision_cfg.attn_pooler_queries,
                 norm_layer=norm_layer,
+                attn_backend=multimodal_cfg.cross_attn_backend,
             )
             self.attn_pool_contrastive = AttentionalPooler(
                 embed_dim,
@@ -211,6 +216,7 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
                 n_head=vision_cfg.attn_pooler_heads,
                 n_queries=1,
                 norm_layer=norm_layer,
+                attn_backend=multimodal_cfg.cross_attn_backend,
             )
             with torch.no_grad():  # match VisionTransformer.init_parameters pooler query init
                 nn.init.normal_(self.attn_pool.query, std=embed_dim ** -0.5)
@@ -258,6 +264,75 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
         self.visual.set_grad_checkpointing(enable, impl=impl)
         self.text.set_grad_checkpointing(enable, impl=impl)
         self.text_decoder.set_grad_checkpointing(enable, impl=impl)
+
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        cfg = parse_attn_backend_cfg(backend)
+        if cfg is None:
+            return
+        if cfg.audio is not None:
+            raise ValueError("attn_backend['audio'] is not supported by CoCa.")
+
+        applied = False
+        if cfg.vision is not None:
+            if hasattr(self.visual, 'set_attn_backend'):
+                self.visual.set_attn_backend(cfg.vision)
+                applied = True
+            else:
+                raise ValueError(
+                    f"attn_backend['vision']={cfg.vision!r} is not supported by {type(self.visual).__name__}."
+                )
+        elif cfg.default is not None:
+            supports_v = (
+                self.visual.supports_attn_backend(cfg.default)
+                if hasattr(self.visual, 'supports_attn_backend')
+                else hasattr(self.visual, 'set_attn_backend')
+            )
+            if supports_v:
+                self.visual.set_attn_backend(cfg.default)
+                applied = True
+
+        s_backend = cfg.self if cfg.self is not None else cfg.default
+        if s_backend is not None:
+            s_applied = False
+            if hasattr(self.text, 'set_attn_backend'):
+                self.text.set_attn_backend(s_backend)
+                s_applied = True
+            if hasattr(self.text_decoder, 'set_attn_backend'):
+                self.text_decoder.set_attn_backend(s_backend)
+                s_applied = True
+            if s_applied:
+                applied = True
+            elif cfg.self is not None:
+                raise ValueError(
+                    f"attn_backend['self']={cfg.self!r} is not supported by this CoCa text tower/decoder."
+                )
+
+        c_backend = cfg.cross if cfg.cross is not None else cfg.default
+        if c_backend is not None:
+            c_applied = False
+            if hasattr(self.text_decoder, 'set_cross_attn_backend'):
+                self.text_decoder.set_cross_attn_backend(c_backend)
+                c_applied = True
+            if self.attn_pool is not None:
+                self.attn_pool.set_attn_backend(c_backend)
+                c_applied = True
+            if self.attn_pool_contrastive is not None:
+                self.attn_pool_contrastive.set_attn_backend(c_backend)
+                c_applied = True
+            if c_applied:
+                applied = True
+            elif cfg.cross is not None:
+                raise ValueError(
+                    f"attn_backend['cross']={cfg.cross!r} is not supported by this CoCa decoder."
+                )
+
+        if (
+            not applied
+            and cfg.default is not None
+            and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
+            and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
+        ):
+            raise ValueError(f"attn_backend={cfg.default!r} is not supported by any tower/decoder on this CoCa model.")
 
     def _encode_image(self, images, normalize: bool = True):
         out = self.visual(images)

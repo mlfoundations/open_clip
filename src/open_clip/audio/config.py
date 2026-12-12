@@ -31,4 +31,5 @@ class CLIPAudioCfg:
     # Eval-time audio-token CAP for NaFlexClap zero-shot (mirror of vision_cfg.image_seq_len). Audio is
     # variable-length, so this is a max, not an exact count. None -> ~10s derived from this model's geometry.
     audio_seq_len: Optional[int] = None
+    attn_backend: Optional[str] = None  # NaFlexVit attention backend ('auto', 'eager', 'sdpa', 'varlen', 'flex')
     naflexvit_cfg: Dict[str, Any] = field(default_factory=dict)  # NaFlexVitCfg overrides (embed_dim/depth/...)

@@ -253,6 +253,11 @@ def main(args):
         enable_fusion=args.audio_fusion,
         int16_normalize=args.audio_int16_normalize,
     )
+    attn_backend = (
+        {'default': args.attn_backend, **args.attn_backend_cfg}
+        if args.attn_backend_cfg
+        else args.attn_backend
+    )
     model, preprocess_train, preprocess_val = create_model_and_transforms(
         args.model,
         args.pretrained,
@@ -275,6 +280,7 @@ def main(args):
         pretrained_audio_path=args.pretrained_audio,
         output_dict=True,
         cache_dir=args.cache_dir,
+        attn_backend=attn_backend,
         **model_kwargs,
     )
     if args.distill:

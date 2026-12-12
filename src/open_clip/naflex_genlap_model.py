@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .attention import AttnBackendArg, parse_attn_backend_cfg
 from .model_traits import GENLAP_TRAITS
 from .audio.naflex_audio import AudioNaFlexCfg, MelPatchEmbed
 from .loss import fused_linear_cross_entropy
@@ -35,7 +36,7 @@ from .naflex_genlip_model import (
     NaFlexGenLipTrunkCfg,
     _make_norm_layer,
     build_patch_attn_mask,
-    build_prefix_lm_mask,
+    build_prefix_lm_attn_mask,
     init_genlm_weights,
     packed_caption_loss,
 )
@@ -167,6 +168,18 @@ class NaFlexGenLap(nn.Module):
         else:
             self.trunk.grad_checkpointing = enable
 
+    @torch.jit.ignore
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        cfg = parse_attn_backend_cfg(backend)
+        if cfg is None:
+            return
+        for role in ('vision', 'audio', 'cross'):
+            if getattr(cfg, role) is not None:
+                raise ValueError(f"attn_backend[{role!r}] is not supported by NaFlexGenLap (use 'self' or 'default').")
+        target = cfg.self if cfg.self is not None else cfg.default
+        if target is not None:
+            self.trunk.set_attn_backend(target)
+
     def fsdp_shard_modules(self) -> List[Tuple[str, nn.Module]]:
         """``(name, module)`` pairs to wrap for FSDP / activation checkpointing (trunk blocks)."""
         return [(f"trunk.layers.{i}", block) for i, block in enumerate(self.trunk.layers)]
@@ -179,7 +192,7 @@ class NaFlexGenLap(nn.Module):
         """Audio-only bidirectional pass -> pooled features (the downstream encoder; no text)."""
         patch_valid = audio['patch_valid']
         x = self.audio_embed(audio['patches'], audio['patch_coord'], patch_valid)
-        attn_mask = build_patch_attn_mask(patch_valid)
+        attn_mask = build_patch_attn_mask(patch_valid, attn_backend=self.trunk.attn_backend)
         pos = build_audio_position_ids(audio['patch_coord'], patch_valid, rope_1d=self.rope_1d)
         cos, sin = self.rotary(x, pos)
         x = self.trunk(x, attn_mask, cos, sin, prefix_tokens=x.shape[1])  # ln_post applied inside trunk
@@ -200,7 +213,7 @@ class NaFlexGenLap(nn.Module):
         txt_emb = self.embed_text(text)                        # (B, Lt, width)
         h = torch.cat([aud_emb, txt_emb], dim=1)               # (B, S, width)
 
-        attn_mask = build_prefix_lm_mask(patch_valid, text_valid)
+        attn_mask = build_prefix_lm_attn_mask(patch_valid, text_valid, self.trunk.attn_backend)
         pos = build_audio_position_ids(audio['patch_coord'], patch_valid, text_valid, rope_1d=self.rope_1d)
         cos, sin = self.rotary(h, pos)
         h = self.trunk(h, attn_mask, cos, sin, prefix_tokens=aud_emb.shape[1])
@@ -235,10 +248,13 @@ class NaFlexGenLap(nn.Module):
             # the first caption token is then predicted from the last *valid* audio token, not a padding slot.
             caption_loss_ce, caption_loss_z = packed_caption_loss(
                 self,
-                self.audio_embed(audio['patches'], audio['patch_coord'], audio['patch_valid']), audio['patch_valid'],
-                build_audio_position_ids(audio['patch_coord'], audio['patch_valid'], text_valid,
-                                         rope_1d=self.rope_1d),
-                text, text_valid,
+                self.audio_embed(audio['patches'], audio['patch_coord'], audio['patch_valid']),
+                audio['patch_valid'],
+                build_audio_position_ids(
+                    audio['patch_coord'], audio['patch_valid'], text_valid, rope_1d=self.rope_1d,
+                ),
+                text,
+                text_valid,
                 z_loss=caption_z_loss,
                 compute_dtype=caption_loss_compute_dtype,
                 chunk_size=caption_loss_chunk_size,
