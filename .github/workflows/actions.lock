@@ -10,6 +10,9 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/clear-cache.yml':
         - 'actions/github-script@v6.4.1'
+    '.github/workflows/plumber.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'getplumber/plumber@v0.7.29'
     '.github/workflows/python-publish.yml':
         - 'actions-ecosystem/action-regex-match@v2.0.2'
         - 'actions/checkout@v2.8.0'
@@ -51,11 +54,29 @@ dependencies:
         commit: 'sha1-6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
         owner_id: 44036562
         repo_id: 192625525
+    'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9':
+        ref: 'v7.0.2'
+        commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+        owner_id: 44036562
+        repo_id: 192625955
     'actions/upload-artifact@v7.0.2':
         ref: 'v7.0.2'
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
+    'getplumber/plumber@v0.7.29':
+        ref: 'v0.7.29'
+        commit: 'sha1-e18ebae58440cee6258b2d0b4cd079047d640c62'
+        owner_id: 255179076
+        repo_id: 1137327132
+        uses:
+            - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+            - 'github/codeql-action@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee'
+    'github/codeql-action@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee':
+        ref: 'v4.39.0'
+        commit: 'sha1-6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee'
+        owner_id: 9919
+        repo_id: 259445878
     'softprops/action-gh-release@v1':
         ref: 'v1'
         commit: 'sha1-de2c0eb89ae2a093876385947365aca7b0e5f844'

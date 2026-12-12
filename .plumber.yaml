@@ -1,0 +1,12 @@
+# Plumber checks the workflows in .github/workflows with its default rules.
+# Only the changes to those defaults are written here.
+extends: plumber:default
+
+github:
+  controls:
+    githubActionMustComeFromAuthorizedSources:
+      includePlumberDefaults: true
+      trustedGithubActions:
+        # The two third-party actions of the Release workflow (python-publish.yml)
+        - actions-ecosystem/action-regex-match
+        - softprops/action-gh-release
