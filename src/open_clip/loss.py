@@ -56,6 +56,14 @@ def gather_features(
     return all_image_features, all_text_features
 
 
+def _mean_cross_entropy(logits, labels):
+    if logits.dtype == torch.float16:
+        # The sum can overflow before division. Reduce in fp32 without upcasting the full logits matrix.
+        losses = F.cross_entropy(logits, labels, reduction="none")
+        return losses.mean(dtype=torch.float32).to(losses.dtype)
+    return F.cross_entropy(logits, labels)
+
+
 class ClipLoss(nn.Module):
 
     def __init__(
@@ -139,8 +147,8 @@ class ClipLoss(nn.Module):
         labels = self.get_ground_truth(device, logits_per_image.shape[0])
 
         total_loss = (
-            F.cross_entropy(logits_per_image, labels) +
-            F.cross_entropy(logits_per_text, labels)
+            _mean_cross_entropy(logits_per_image, labels) +
+            _mean_cross_entropy(logits_per_text, labels)
         ) / 2
 
         return {"contrastive_loss": total_loss} if output_dict else total_loss
@@ -281,8 +289,8 @@ class DistillClipLoss(ClipLoss):
         labels = self.get_ground_truth(image_features.device, logits_per_image.shape[0])
 
         contrastive_loss = (
-            F.cross_entropy(logits_per_image, labels) +
-            F.cross_entropy(logits_per_text, labels)
+            _mean_cross_entropy(logits_per_image, labels) +
+            _mean_cross_entropy(logits_per_text, labels)
         ) / 2
 
         distill_loss = (

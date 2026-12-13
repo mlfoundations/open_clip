@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from open_clip import loss as loss_module
@@ -38,6 +39,24 @@ def test_all_gather_with_grad_falls_back_to_distributed_nn(monkeypatch):
     out = loss_module._all_gather_with_grad(x)
 
     assert torch.equal(out, torch.cat([x, x + 1], dim=0))
+
+
+@pytest.mark.parametrize("distill", [False, True], ids=["clip", "distill"])
+def test_clip_fp16_contrastive_loss_reduction(distill):
+    """Finite per-example losses can sum to more than the fp16 maximum before averaging."""
+    generator = torch.Generator().manual_seed(123)
+    features = torch.randn(2, 1024, 16, generator=generator)
+    image, text = torch.nn.functional.normalize(features, dim=-1).half()
+    scale = torch.tensor(100.0)
+    reference = loss_module.ClipLoss()(image.float(), text.float(), scale)
+
+    if distill:
+        loss, _ = loss_module.DistillClipLoss()(image, text, scale, image, text, scale)
+    else:
+        loss = loss_module.ClipLoss()(image, text, scale)
+
+    assert torch.isfinite(loss)
+    torch.testing.assert_close(loss.float(), reference, rtol=1e-3, atol=0)
 
 
 def test_distill_clip_loss_with_logit_bias():
