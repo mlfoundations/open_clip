@@ -6,7 +6,30 @@ import pytest
 import torch
 from torch import nn
 
+from open_clip.model import CLIP, CustomTextCLIP, convert_to_custom_text_state_dict
 from open_clip.transformer import CustomTransformer, LayerNorm, Transformer
+
+
+@pytest.mark.parametrize("intermediates", [False, True])
+def test_clip_bidirectional_pad_mask_matches_text_tower(intermediates):
+    torch.manual_seed(0)
+    cfg = dict(
+        embed_dim=16,
+        vision_cfg=dict(image_size=32, patch_size=16, width=32, head_width=16, layers=1),
+        text_cfg=dict(context_length=5, vocab_size=32, width=16, heads=2, layers=2,
+                      no_causal_mask=True, use_pad_mask=True, pad_id=7, pool_type="first"),
+    )
+    model = CLIP(**cfg).eval()
+    reference = CustomTextCLIP(**cfg).eval()
+    reference.load_state_dict(convert_to_custom_text_state_dict(model.state_dict()))
+    text = torch.tensor([[1, 0, 2, 7, 7], [1, 3, 4, 2, 7]])
+    with torch.no_grad():
+        expected = reference.encode_text(text)
+        if intermediates:
+            actual = model.forward_intermediates(text=text, normalize=False)["text_features"]
+        else:
+            actual = model.encode_text(text)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("block_types", [
