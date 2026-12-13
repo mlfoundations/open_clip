@@ -452,6 +452,7 @@ class CLIP(nn.Module):
         self.text_projection = text.text_projection
         self.text_pool_type = text.pool_type
         self.text_eos_id = text.eos_id
+        self.text_pad_id = text.pad_id if text.use_pad_mask else None
         self.register_buffer('attn_mask', text.attn_mask, persistent=False)
 
         lshape = [1] if nonscalar_logit_scale else []
@@ -488,13 +489,19 @@ class CLIP(nn.Module):
     def encode_image(self, image, normalize: bool = False):
         return self._encode_image(image, normalize=normalize)
 
+    def _text_attn_mask(self, text: torch.Tensor) -> Optional[torch.Tensor]:
+        if self.text_pad_id is None:
+            return self.attn_mask
+        # Bidirectional key mask, broadcast over heads and query positions.
+        return (text != self.text_pad_id)[:, None, None, :]
+
     def _encode_text(self, text, normalize: bool = False):
         cast_dtype = self.transformer.get_cast_dtype()
 
         x = self.token_embedding(text).to(cast_dtype)  # [batch_size, n_ctx, d_model]
 
         x = x + self.positional_embedding.to(cast_dtype)
-        x = self.transformer(x, attn_mask=self.attn_mask)
+        x = self.transformer(x, attn_mask=self._text_attn_mask(text))
         x = self.ln_final(x)  # [batch_size, n_ctx, transformer.width]
         x = text_global_pool(x, text, self.text_pool_type, eos_token_id=getattr(self, "text_eos_id", None))
         if self.text_projection is not None:
@@ -575,7 +582,7 @@ class CLIP(nn.Module):
             x = x + self.positional_embedding.to(cast_dtype)
             x, intermediates = self.transformer.forward_intermediates(
                 x,
-                attn_mask=self.attn_mask,
+                attn_mask=self._text_attn_mask(text),
                 indices=text_indices
             )
             if normalize_intermediates:
