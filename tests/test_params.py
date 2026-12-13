@@ -62,3 +62,15 @@ def test_lock_text_freeze_layer_norm_defaults_true():
     assert parse_args([]).lock_text_freeze_layer_norm is True
     assert parse_args(["--lock-text-freeze-layer-norm"]).lock_text_freeze_layer_norm is True
     assert parse_args(["--no-lock-text-freeze-layer-norm"]).lock_text_freeze_layer_norm is False
+
+
+def test_opt_kwargs_preserve_equals_in_value():
+    args = parse_args(["--opt-kwargs", "mode='a=b'", "foreach=False"])
+    assert args.opt_kwargs == {"mode": "a=b", "foreach": False}
+
+
+def test_aug_cfg_missing_assignment(capsys):
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--aug-cfg", "scale"])
+    assert exc.value.code == 2
+    assert "--aug-cfg" in capsys.readouterr().err

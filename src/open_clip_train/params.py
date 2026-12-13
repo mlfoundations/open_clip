@@ -17,10 +17,12 @@ class ParseKwargs(argparse.Action):
         for value in values:
             if not value:
                 continue
-            key, value = value.split('=')
+            key, sep, value = value.partition('=')
+            if not sep or not key:
+                raise argparse.ArgumentError(self, "expected a key=value assignment")
             try:
                 kw[key] = ast.literal_eval(value)
-            except ValueError:
+            except (ValueError, SyntaxError):
                 kw[key] = str(value)  # fallback to string (avoid need to escape on command line)
         setattr(namespace, self.dest, kw)
 
