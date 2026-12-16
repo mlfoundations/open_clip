@@ -58,6 +58,13 @@ def test_siglip_chunk_size_rejects_negative_values():
         parse_args(["--siglip", "--siglip-chunk-size", "-1"])
 
 
+@pytest.mark.parametrize("option", ["--accum-freq", "--log-every-n-steps"])
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_training_step_intervals_must_be_positive(option, value):
+    with pytest.raises(ValueError, match=option):
+        parse_args([option, value])
+
+
 def test_lock_text_freeze_layer_norm_defaults_true():
     assert parse_args([]).lock_text_freeze_layer_norm is True
     assert parse_args(["--lock-text-freeze-layer-norm"]).lock_text_freeze_layer_norm is True

@@ -581,7 +581,7 @@ def parse_args(args):
              "--torchcompile-strategy blocks (recompute already stays eager there).",
     )
     parser.add_argument(
-        "--accum-freq", type=int, default=1, help="Update the model every --acum-freq steps."
+        "--accum-freq", type=int, default=1, help="Update the model every N steps (N > 0)."
     )
     parser.add_argument(
         "--device", default="cuda", type=str, help="Accelerator to use."
@@ -698,7 +698,7 @@ def parse_args(args):
         "--log-every-n-steps",
         type=int,
         default=100,
-        help="Log every n steps to the console (the human-readable line).",
+        help="Log every N steps to the console (N > 0).",
     )
     parser.add_argument(
         "--log-metric-every-n-steps",
@@ -969,6 +969,11 @@ def parse_args(args):
     )
 
     args = parser.parse_args(args)
+
+    if args.accum_freq <= 0:
+        raise ValueError(f"--accum-freq must be > 0, got {args.accum_freq}.")
+    if args.log_every_n_steps <= 0:
+        raise ValueError(f"--log-every-n-steps must be > 0, got {args.log_every_n_steps}.")
 
     # Guard here (not just in NaFlexBatchScheduler) so the collate-only variable-text paths that bypass the
     # scheduler (standard CLAP / synthetic / plain CLIP) also reject non-positive values.
