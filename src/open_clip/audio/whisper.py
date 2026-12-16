@@ -8,7 +8,7 @@ raw waveforms and outputs projected sequence embeddings.
 import logging
 import os
 from functools import lru_cache
-from typing import Iterable, Optional, Tuple, Union
+from typing import Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -179,43 +179,37 @@ class MultiHeadAttention(nn.Module):
         return self.out(wv), qk
 
     def qkv_attention(
-        self,
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        mask: Optional[Tensor] = None,
+            self,
+            q: Tensor,
+            k: Tensor,
+            v: Tensor,
+            mask: Optional[Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        _, n_ctx, n_state = q.shape
+        n_batch, n_ctx, n_state = q.shape
         scale = (n_state // self.n_head) ** -0.25
         q = q.view(*q.shape[:2], self.n_head, -1).permute(0, 2, 1, 3)
         k = k.view(*k.shape[:2], self.n_head, -1).permute(0, 2, 1, 3)
         v = v.view(*v.shape[:2], self.n_head, -1).permute(0, 2, 1, 3)
         if mask is not None:
-            mask = mask[..., :n_ctx, : k.size(-2)]
+            mask = mask[..., :n_ctx, :k.size(-2)]
 
         if SDPA_AVAILABLE and MultiHeadAttention.use_sdpa:
-            if (
-                mask is not None
-                and mask.is_floating_point()
-                and mask.dtype not in (q.dtype, torch.float32)
-            ):
-                # SDPA accepts float32 masks without narrowing additive biases.
-                mask = mask.float()
-            a = scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)
+            a = scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=mask,
+                is_causal=False,
+            )
             out = a.permute(0, 2, 1, 3).flatten(start_dim=2)
             qk = None
         else:
             qk = (q * scale) @ (k * scale).transpose(-1, -2)
-            if mask is None:
-                qk = qk.float()
-                w = F.softmax(qk, dim=-1)
-            else:
-                qk = (qk + mask).float()
-                # Keep fully masked rows zero with finite softmax gradients.
-                all_masked = (mask == float("-inf")).all(dim=-1, keepdim=True)
-                w = F.softmax(qk.masked_fill(all_masked, 0.0), dim=-1)
-                w = w.masked_fill(all_masked, 0.0)
-            out = (w.to(q.dtype) @ v).permute(0, 2, 1, 3).flatten(start_dim=2)
+            if mask is not None:
+                qk = qk + mask
+            qk = qk.float()
+            w = F.softmax(qk, dim=-1).to(q.dtype)
+            out = (w @ v).permute(0, 2, 1, 3).flatten(start_dim=2)
             qk = qk.detach()
 
         return out, qk
