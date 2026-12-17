@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .attention import AttnBackendArg, _set_attn_backends
 from .model_traits import CLAP_TRAITS
 from .audio.config import CLIPAudioCfg
 from .model import CLIPTextCfg, _build_text_tower, _compute_logits
@@ -60,6 +61,9 @@ class CLAP(nn.Module):
     def set_grad_checkpointing(self, enable: bool = True, impl: str = 'inline'):
         self.audio.set_grad_checkpointing(enable, impl=impl)
         self.text.set_grad_checkpointing(enable, impl=impl)
+
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        _set_attn_backends(backend, audio=self.audio, self_attn=(self.text,))
 
     def no_weight_decay(self):
         no_wd = set()

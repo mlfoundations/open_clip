@@ -6,6 +6,9 @@ from torch.nn import functional as F
 import numpy as np
 from dataclasses import dataclass
 
+from .attention import AttnBackendArg, _set_attn_backends
+from .loss import fused_caption_loss
+from .model import CLIPTextCfg, CLIPVisionCfg, _build_vision_tower, _build_text_tower, _forward_tower_intermediates
 from .model_traits import COCA_TRAITS
 from .transformer import (
     AttentionalPooler,
@@ -15,8 +18,6 @@ from .transformer import (
     ModernMultimodalTransformer,
     MultimodalTransformer,
 )
-from .loss import fused_caption_loss
-from .model import CLIPTextCfg, CLIPVisionCfg, _build_vision_tower, _build_text_tower, _forward_tower_intermediates
 
 
 @dataclass
@@ -32,6 +33,8 @@ class MultimodalCfg(CLIPTextCfg):
     pool_type: str = 'avg'  # contrastive pool: 'avg' masked mean excl pads | 'avg_all' mean incl pads (legacy)
     proj_type: str = 'none'  # contrastive text projection; 'none' (paper/legacy) requires embed_dim == width
     tie_lm_head: bool = False  # share lm_head weight with token_embedding (modern decoder only)
+    # Cross-attention backend over padded context tokens ('auto', 'eager', 'sdpa', 'varlen', 'flex').
+    cross_attn_backend: Optional[str] = None
 
 
 def _build_text_decoder_tower(
@@ -61,6 +64,7 @@ def _build_text_decoder_tower(
         output_dim=embed_dim,
         act_layer=act_layer,
         norm_layer=norm_layer,
+        cross_attn_backend=multimodal_cfg.cross_attn_backend,
     )
 
     return decoder
@@ -204,6 +208,7 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
                 n_head=vision_cfg.attn_pooler_heads,
                 n_queries=vision_cfg.attn_pooler_queries,
                 norm_layer=norm_layer,
+                attn_backend=multimodal_cfg.cross_attn_backend,
             )
             self.attn_pool_contrastive = AttentionalPooler(
                 embed_dim,
@@ -211,6 +216,7 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
                 n_head=vision_cfg.attn_pooler_heads,
                 n_queries=1,
                 norm_layer=norm_layer,
+                attn_backend=multimodal_cfg.cross_attn_backend,
             )
             with torch.no_grad():  # match VisionTransformer.init_parameters pooler query init
                 nn.init.normal_(self.attn_pool.query, std=embed_dim ** -0.5)
@@ -258,6 +264,15 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
         self.visual.set_grad_checkpointing(enable, impl=impl)
         self.text.set_grad_checkpointing(enable, impl=impl)
         self.text_decoder.set_grad_checkpointing(enable, impl=impl)
+
+    def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
+        _set_attn_backends(
+            backend,
+            vision=self.visual,
+            self_attn=(self.text, self.text_decoder),
+            cross_attn=self.text_decoder,
+            cross_pools=(self.attn_pool, self.attn_pool_contrastive),
+        )
 
     def _encode_image(self, images, normalize: bool = True):
         out = self.visual(images)
