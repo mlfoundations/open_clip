@@ -531,6 +531,9 @@ def create_model(
         output_dict: If True and model supports it, return dict output.
         require_pretrained: Raise error if no `pretrained` CLIP weights loaded when required.
         weights_only: Use weights_only=True for torch.load (safer).
+        attn_backend: Global backend ('auto', 'eager', 'sdpa', 'varlen', 'flex') or an AttnBackendCfg
+            or dict with default, vision, audio, self and cross overrides. Global settings skip unsupported
+            towers. Explicit role overrides take precedence.
         **model_kwargs: Additional keyword arguments for model constructor (highest override priority).
 
     Returns:
@@ -1313,11 +1316,8 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
 
     options = {} if task_cls in (GenLipTask, GenLapTask) else dict(rank=args.rank, world_size=args.world_size)
     if task_cls in (CLIPTask, CLAPTask, DistillCLIPTask, CoCaTask):
-        options.update(
-            local_loss=args.local_loss,
-            gather_with_grad=args.gather_with_grad,
-            cache_labels=_use_loss_label_cache(args),
-        )
+        options.update(local_loss=args.local_loss, gather_with_grad=args.gather_with_grad,
+                       cache_labels=_use_loss_label_cache(args))
     if task_cls in (CoCaTask, GenLipTask, GenLapTask):
         options.update(
             caption_z_loss_weight=getattr(args, 'caption_z_loss_weight', 0.0),
@@ -1333,12 +1333,8 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
     elif task_cls is SigLIPTask:
         options.update(dist_impl=args.loss_dist_impl, chunk_size=getattr(args, 'siglip_chunk_size', 0))
     elif task_cls is CLAPTask and args.siglip:
-        options['loss'] = SigLipLoss(
-            rank=args.rank,
-            world_size=args.world_size,
-            dist_impl=args.loss_dist_impl,
-            chunk_size=getattr(args, 'siglip_chunk_size', 0),
-        )
+        options['loss'] = SigLipLoss(rank=args.rank, world_size=args.world_size, dist_impl=args.loss_dist_impl,
+                                     chunk_size=getattr(args, 'siglip_chunk_size', 0))
     task = (task_cls(model, dist_model, **options) if task_cls is DistillCLIPTask
             else task_cls(model, **options))
     if naflex_data_config is not None:
@@ -1471,6 +1467,9 @@ def create_model_and_transforms(
         cache_dir: Cache directory for downloads.
         output_dict: If True and model supports it, return dict output.
         weights_only: Use weights_only=True for torch.load (safer).
+        attn_backend: Global backend ('auto', 'eager', 'sdpa', 'varlen', 'flex') or an AttnBackendCfg
+            or dict with default, vision, audio, self and cross overrides. Global settings skip unsupported
+            towers. Explicit role overrides take precedence.
         **model_kwargs: Additional keyword arguments for model constructor (highest override priority).
 
     Returns:
@@ -1602,6 +1601,9 @@ def create_model_from_pretrained(
         return_transform: If True, returns (model, preprocess). If False, returns only model.
         cache_dir: Cache directory for downloads.
         weights_only: Use weights_only=True for torch.load (safer).
+        attn_backend: Global backend ('auto', 'eager', 'sdpa', 'varlen', 'flex') or an AttnBackendCfg
+            or dict with default, vision, audio, self and cross overrides. Global settings skip unsupported
+            towers. Explicit role overrides take precedence.
         **model_kwargs: Additional keyword arguments for model constructor (highest override priority).
 
     Returns:

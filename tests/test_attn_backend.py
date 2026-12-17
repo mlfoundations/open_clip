@@ -11,21 +11,24 @@ from open_clip.attention import (
     AttnBackendCfg,
     CrossAttnMask,
     VarlenMeta,
+    build_flex_padding_mask,
     build_packed_prefix_lm_block_mask,
     build_prefix_lm_block_mask,
+    build_varlen_meta,
     cross_attention,
+    dispatch_attention,
     flex_supported,
     has_flex,
     has_varlen,
+    pack_tokens,
     parse_attn_backend_cfg,
     prepare_cross_attn,
     resolve_attn_backend,
-    self_attention,
 )
 from open_clip.clap_model import CLAP
 from open_clip.coca_model import CoCa
 from open_clip.mammut_model import MaMMUT
-from open_clip.model import CLIPTextCfg, CustomTextCLIP, _build_text_tower
+from open_clip.model import CLIPTextCfg, _build_text_tower
 from open_clip.naflex_genlap_model import NaFlexGenLap
 from open_clip.naflex_genlip_model import (
     NaFlexGenLip,
@@ -118,6 +121,49 @@ def test_mask_wrappers_not_dataclasses():
     assert not is_dataclass(VarlenMeta)
 
 
+@pytest.mark.parametrize('backend', ['sdpa', 'eager', 'flex', 'varlen'])
+def test_reject_mismatched_structured_masks(backend):
+    q = torch.randn(1, 2, 8, 16)
+    valid = torch.ones(1, 8, dtype=torch.bool)
+    if backend != 'varlen':
+        with pytest.raises(TypeError, match='VarlenMeta'):
+            dispatch_attention(q, q, q, attn_mask=build_varlen_meta(valid), backend=backend)
+    if backend != 'flex' and has_flex:
+        with pytest.raises(TypeError, match='BlockMask'):
+            dispatch_attention(q, q, q, attn_mask=build_flex_padding_mask(valid), backend=backend)
+
+
+@pytest.mark.parametrize('cross', [False, True])
+@pytest.mark.parametrize('scale', [None, 0.5])
+def test_varlen_unaligned_head_dim(cross, scale):
+    """Check both the default (unpadded) scale and an explicit scale, including backward."""
+    _needs_backend('varlen')
+    torch.manual_seed(36)
+    valid = torch.tensor([[1, 1, 1, 1], [1, 0, 1, 0]], device='cuda', dtype=torch.bool)
+    meta = build_varlen_meta(valid)
+    q, k, v = [
+        torch.randn(2, 2, length, 10, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+        for length in (3 if cross else 4, 4, 4)
+    ]
+
+    def pack(x):
+        return pack_tokens(x.transpose(1, 2), meta).transpose(1, 2)
+
+    ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=valid[:, None, None, :], scale=scale)
+    if cross:
+        mask = CrossAttnMask('varlen', valid, meta)
+        out = cross_attention(q, pack(k), pack(v), mask, scale=scale)
+    else:
+        ref = pack(ref)
+        out = dispatch_attention(pack(q), pack(k), pack(v), attn_mask=meta, backend='varlen', scale=scale)
+
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+    grad = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v), grad)
+    refs = torch.autograd.grad(ref, (q, k, v), grad)
+    torch.testing.assert_close(grads, refs, atol=3e-2, rtol=3e-2)
+
+
 def _eval_block_mask(block_mask, batch_size: int, seq_len: int, device: torch.device) -> torch.Tensor:
     b = torch.arange(batch_size, device=device)[:, None, None, None]
     h = torch.zeros(1, device=device, dtype=torch.long)
@@ -145,7 +191,7 @@ def test_prefix_lm_block_mask_parity(backend):
     tv[1, :7] = True
 
     ref_mask = build_prefix_lm_mask(pv, tv)
-    ref = self_attention(q, k, v, attn_mask=ref_mask, backend='sdpa')
+    ref = dispatch_attention(q, k, v, attn_mask=ref_mask, backend='sdpa')
 
     tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
     if backend == 'flex':
@@ -155,7 +201,7 @@ def test_prefix_lm_block_mask_parity(backend):
             return
     else:
         mask = ref_mask
-    out = self_attention(q, k, v, attn_mask=mask, backend=backend)
+    out = dispatch_attention(q, k, v, attn_mask=mask, backend=backend)
 
     assert torch.allclose(out, ref, atol=tol, rtol=tol)
 
@@ -177,13 +223,13 @@ def test_packed_prefix_lm_block_mask_parity():
     v = torch.randn(B, H, T, D, device=dev, dtype=dtype)
 
     ref_mask = build_packed_prefix_lm_mask(prefix_dst, text_dst)
-    ref = self_attention(q, k, v, attn_mask=ref_mask, backend='sdpa')
+    ref = dispatch_attention(q, k, v, attn_mask=ref_mask, backend='sdpa')
 
     block_mask = build_packed_prefix_lm_block_mask(k_lens, m_lens, T)
     assert torch.equal(_eval_block_mask(block_mask, B, T, dev), ref_mask)
     if not flex_supported(q):
         return
-    out = self_attention(q, k, v, attn_mask=block_mask, backend='flex')
+    out = dispatch_attention(q, k, v, attn_mask=block_mask, backend='flex')
 
     tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
     assert torch.allclose(out, ref, atol=tol, rtol=tol)
@@ -330,9 +376,10 @@ def test_genlap_flex_parity_and_runtime_switch(pack_prefix):
 def test_genlip_genlap_reject_varlen():
     with pytest.raises(ValueError, match="not supported"):
         NaFlexGenLip(**_tiny_genlip_cfg(attn_backend='varlen'))
-    model = NaFlexGenLip(**_tiny_genlip_cfg(attn_backend='sdpa'))
-    with pytest.raises(ValueError, match="not supported"):
-        model.set_attn_backend('varlen')
+    if has_varlen:
+        model = NaFlexGenLip(**_tiny_genlip_cfg(attn_backend='sdpa'))
+        with pytest.raises(ValueError, match="not supported"):
+            model.set_attn_backend('varlen')
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -706,123 +753,57 @@ def test_factory_global_and_per_role_overrides():
         assert vit_naflex.visual.trunk.attn_backend == 'varlen'
 
 
-def test_global_varlen_skips_dense_timm_vit_on_modern_mammut():
-    """Global attn_backend='varlen' skips unsupported dense timm ViT while configuring the modern decoder,
-    whereas explicit {'vision': 'varlen'} remains strict (both at factory creation and runtime switching)."""
-    if not has_varlen:
-        pytest.skip('varlen_attn requires PyTorch >= 2.11')
-
+@pytest.mark.parametrize('backend,dense,kwargs', [
+    ('varlen', True, {}),
+    ('flex', True, {'attn_drop_rate': 0.1}),
+    ('varlen', False, {'drop_path_rate': 0.1}),
+    ('varlen', False, {'attn_layer': 'legacy'}),
+    ('flex', False, {'attn_layer': 'legacy'}),
+    ('flex', False, {'attn_type': 'legacy'}),
+])
+def test_global_backend_skips_incompatible_vision(backend, dense, kwargs):
+    """Both creation and runtime skip unsupported towers globally and reject explicit overrides."""
     from open_clip.factory import _apply_attn_backend_overrides
 
-    base_cfg = dict(
-        embed_dim=64,
-        vision_cfg=dict(
-            image_size=64,
-            timm_model_name='vit_tiny_patch16_224',
-            timm_model_pretrained=False,
-            timm_pool='avg',
-            timm_proj='linear',
-            output_tokens=True,
-            timm_model_kwargs=dict(img_size=64, embed_dim=64, depth=2, num_heads=4),
-        ),
-        multimodal_cfg=dict(
-            text_arch='modern', context_length=24, vocab_size=128,
-            width=64, heads=4, layers=2, cross_attn_ratio=1,
-            pad_id=0, bos_id=1, eos_id=2,
-            pool_type='mean', pos_embed='rope', mlp_type='swiglu', norm_type='rmsnorm',
-            qk_norm=True, attn_gated=True,
-        ),
-    )
+    if backend == 'varlen' and not has_varlen:
+        pytest.skip('varlen requires PyTorch >= 2.11')
+    if not _HAS_TIMM_ATTN_BACKEND and ('attn_layer' in kwargs or 'attn_type' in kwargs):
+        pytest.skip('legacy attention override requires timm AttentionFlex support')
 
-    # Factory override: global 'varlen' skips dense ViT, applies to modern MaMMUT decoder
-    cfg_global = deepcopy(base_cfg)
-    _apply_attn_backend_overrides(cfg_global, attn_backend='varlen')
-    assert 'attn_backend' not in cfg_global['vision_cfg']
-    assert cfg_global['multimodal_cfg']['attn_backend'] == 'varlen'
-    assert cfg_global['multimodal_cfg']['cross_attn_backend'] == 'varlen'
+    cfg = _tiny_naflex_mammut_cfg(text_arch='modern')
+    vision = cfg['vision_cfg']
+    if dense:
+        vision.pop('image_seq_len')
+        vision['timm_model_name'] = 'vit_tiny_patch16_224'
+        vision['timm_model_kwargs']['img_size'] = 64
+    # Explicit model kwargs take precedence over the top-level drop path setting.
+    vision['timm_drop_path'] = 0.
+    vision['timm_model_kwargs'].update(kwargs)
 
-    model = MaMMUT(**cfg_global)
-    assert model.text.attn_backend == 'varlen'
-    assert model.text.cross_attn_backend == 'varlen'
+    strict = deepcopy(cfg)
+    _apply_attn_backend_overrides(strict, {'vision': backend})
+    assert strict['vision_cfg']['attn_backend'] == backend
+    with pytest.raises((ValueError, RuntimeError)):
+        MaMMUT(**strict)
 
-    # Runtime switching: global 'varlen' succeeds (skips dense ViT), explicit {'vision': 'varlen'} fails
+    _apply_attn_backend_overrides(cfg, backend)
+    assert vision['attn_backend'] == 'sdpa'
+    model = MaMMUT(**cfg)
+    assert model.text.attn_backend == model.text.cross_attn_backend == backend
     model.set_attn_backend('sdpa')
-    assert model.text.attn_backend == 'sdpa'
-    model.set_attn_backend('varlen')
-    assert model.text.attn_backend == 'varlen'
-    assert model.text.cross_attn_backend == 'varlen'
-    with pytest.raises((ValueError, RuntimeError)):
-        model.set_attn_backend({'vision': 'varlen'})
-
-    # Explicit factory override {'vision': 'varlen'} remains strict
-    cfg_strict = deepcopy(base_cfg)
-    _apply_attn_backend_overrides(cfg_strict, attn_backend={'vision': 'varlen'})
-    assert cfg_strict['vision_cfg']['attn_backend'] == 'varlen'
-    with pytest.raises((ValueError, RuntimeError)):
-        MaMMUT(**cfg_strict)
-
-    # NaFlex vision with timm_drop_path=0.0 overridden by timm_model_kwargs={'drop_path_rate': 0.1}:
-    # global 'varlen' must follow TimmModel.__init__ precedence (kwargs wins) and skip vision
-    cfg_dp = _tiny_naflex_mammut_cfg(text_arch='modern')
-    cfg_dp['vision_cfg'].pop('attn_backend', None)
-    cfg_dp['multimodal_cfg'].pop('attn_backend', None)
-    cfg_dp['multimodal_cfg'].pop('cross_attn_backend', None)
-    cfg_dp['vision_cfg']['timm_drop_path'] = 0.0
-    cfg_dp['vision_cfg']['timm_model_kwargs']['drop_path_rate'] = 0.1
-    _apply_attn_backend_overrides(cfg_dp, attn_backend='varlen')
-    assert 'attn_backend' not in cfg_dp['vision_cfg']
-    assert cfg_dp['multimodal_cfg']['attn_backend'] == 'varlen'
-    assert cfg_dp['multimodal_cfg']['cross_attn_backend'] == 'varlen'
-    m_dp = MaMMUT(**cfg_dp)
-    assert m_dp.text.attn_backend == 'varlen'
-    assert m_dp.text.cross_attn_backend == 'varlen'
+    assert model.text.attn_backend == model.text.cross_attn_backend == 'sdpa'
+    model.set_attn_backend(backend)
+    assert model.text.attn_backend == model.text.cross_attn_backend == backend
+    assert getattr(model.visual.trunk.blocks[0].attn, 'attn_backend', 'sdpa') == 'sdpa'
+    with pytest.raises(ValueError, match='vision'):
+        model.set_attn_backend({'vision': backend})
 
 
-def test_runtime_flex_skips_dense_timm_vit_with_attn_drop():
-    """Runtime global set_attn_backend('flex') skips a dense timm ViT with attn_drop_rate > 0
-    (matching factory behavior) and still switches the modern MaMMUT decoder to flex."""
-    _needs_backend('flex')
-    from open_clip.factory import _apply_attn_backend_overrides
-
-    base_cfg = dict(
-        embed_dim=64,
-        vision_cfg=dict(
-            image_size=64,
-            timm_model_name='vit_tiny_patch16_224',
-            timm_model_pretrained=False,
-            timm_pool='avg',
-            timm_proj='linear',
-            output_tokens=True,
-            attn_backend='sdpa',
-            timm_model_kwargs=dict(img_size=64, embed_dim=64, depth=2, num_heads=4, attn_drop_rate=0.1),
-        ),
-        multimodal_cfg=dict(
-            text_arch='modern', context_length=24, vocab_size=128,
-            width=64, heads=4, layers=2, cross_attn_ratio=1,
-            pad_id=0, bos_id=1, eos_id=2,
-            pool_type='mean', pos_embed='rope', mlp_type='swiglu', norm_type='rmsnorm',
-            qk_norm=True, attn_gated=True,
-        ),
-    )
-
-    # Factory global 'flex' leaves vision on SDPA, sets decoder to flex
-    cfg_global = deepcopy(base_cfg)
-    _apply_attn_backend_overrides(cfg_global, attn_backend='flex')
-    assert cfg_global['vision_cfg']['attn_backend'] == 'sdpa'
-    assert cfg_global['multimodal_cfg']['attn_backend'] == 'flex'
-    assert cfg_global['multimodal_cfg']['cross_attn_backend'] == 'flex'
-
-    # Starting on SDPA and switching globally to 'flex' at runtime must match factory behavior
-    model = MaMMUT(**base_cfg)
-    model.set_attn_backend('flex')
-    assert model.text.attn_backend == 'flex'
-    assert model.text.cross_attn_backend == 'flex'
-    if _HAS_TIMM_ATTN_BACKEND:
-        assert model.visual.trunk.blocks[0].attn.attn_backend == 'sdpa'
-
-    # Explicit per-role {'vision': 'flex'} stays strict and raises
-    with pytest.raises((ValueError, RuntimeError)):
-        model.set_attn_backend({'vision': 'flex'})
+def test_runtime_invalid_role_does_not_partially_switch_model():
+    model = MaMMUT(**_tiny_naflex_mammut_cfg(text_arch='modern'))
+    with pytest.raises(ValueError, match='audio'):
+        model.set_attn_backend({'vision': 'eager', 'audio': 'sdpa'})
+    assert model.visual.trunk.blocks[0].attn.fused_attn
 
 
 def test_factory_positional_args_and_keyword_only_attn_backend():
@@ -884,8 +865,9 @@ def test_factory_invalid_role_overrides():
         open_clip.create_model('naflexgenlip_test', attn_backend={'cross': 'flex'})
     with pytest.raises(ValueError, match="cross"):
         open_clip.create_model('naflexclap_test', attn_backend={'cross': 'flex'})
-    with pytest.raises(ValueError, match="no supported tower"):
-        open_clip.create_model('naflexgenlip_test', attn_backend='varlen')
+    if has_varlen:
+        with pytest.raises(ValueError, match="no supported tower"):
+            open_clip.create_model('naflexgenlip_test', attn_backend='varlen')
     with pytest.raises(ValueError, match="no supported tower"):
         open_clip.create_model('RN50', attn_backend='flex')
     with pytest.raises(ValueError, match="no supported tower"):
@@ -1005,16 +987,33 @@ def test_cli_attn_backend_flags_parse():
     }
 
 
+@pytest.mark.skipif(not _CUDA, reason='compiled flex tests require CUDA')
+def test_flex_mixed_masks_use_independent_compile_caches():
+    _needs_backend('flex')
+    if 'isolate_recompiles' not in inspect.signature(torch.compile).parameters:
+        pytest.skip('requires torch.compile support for isolated caches')
+
+    valid = torch.ones(2, 64, dtype=torch.bool, device='cuda')
+    valid[:, -4:] = False
+    lengths = torch.tensor([20, 24], device='cuda')
+    masks = [
+        build_flex_padding_mask(valid),
+        build_prefix_lm_block_mask(valid, 24),
+        build_packed_prefix_lm_block_mask(lengths, lengths, 64),
+        CrossAttnMask('flex', valid).flex_mask(64),
+    ]
+    q = torch.randn(2, 4, 64, 16, device='cuda', dtype=torch.bfloat16)
+    # Each mask_mod would specialize the same flex_attention frame and exhaust a shared cache.
+    torch._dynamo.reset()
+    with torch._dynamo.config.patch(recompile_limit=2, fail_on_recompile_limit_hit=True):
+        for mask in masks:
+            out = dispatch_attention(q, q, q, attn_mask=mask, backend='flex')
+            assert torch.isfinite(out).all()
+
+
 @pytest.mark.skipif(not _CUDA, reason='CUDA memory check for compiled flex masks')
 def test_flex_mask_builders_memory_and_many_shapes():
     _needs_backend('flex')
-    from open_clip.attention import (
-        CrossAttnMask,
-        build_flex_padding_mask,
-        build_packed_prefix_lm_block_mask,
-        build_prefix_lm_block_mask,
-    )
-
     lens = [64, 96, 128, 192, 256, 384, 512, 576, 784, 1024, 3840]
     peaks = {}
     for i, P in enumerate(lens):

@@ -1,7 +1,7 @@
 """Attention backend dispatch utilities for OpenCLIP native and multimodal towers.
 
 Supports explicit string-based backend selection matching timm's ``attn_backend`` convention:
- * ``'auto'`` / ``None`` - resolves to ``'sdpa'`` (or ``'eager'`` if SDPA unavailable)
+ * ``'auto'`` / ``None`` - resolves to ``'sdpa'``
  * ``'eager'`` - manual ``softmax(q @ k^T * scale) @ v``
  * ``'sdpa'`` - ``F.scaled_dot_product_attention`` with dense bool / additive masks
  * ``'varlen'`` - packed (unpadded) tokens with ``torch.nn.attention.varlen.varlen_attn`` (PyTorch >= 2.11,
@@ -16,6 +16,7 @@ Covers:
  * Padded-context cross-attention (MaMMUT / CoCa decoders & AttentionalPooler): all backends
 """
 from dataclasses import dataclass
+from functools import cache
 import inspect
 from typing import Any, Dict, Optional, Tuple, Union
 
@@ -25,12 +26,11 @@ import torch.nn.functional as F
 __all__ = [
     'ATTN_BACKENDS',
     'PREFIX_LM_ATTN_BACKENDS',
-    'CROSS_ATTN_BACKENDS',
     'ATTN_BACKEND_ROLES',
     'AttnBackendCfg',
     'AttnBackendArg',
+    'AttnMask',
     'parse_attn_backend_cfg',
-    'has_sdpa',
     'has_varlen',
     'has_flex',
     'resolve_attn_backend',
@@ -45,15 +45,15 @@ __all__ = [
     'build_flex_padding_mask',
     'build_prefix_lm_block_mask',
     'build_packed_prefix_lm_block_mask',
-    'self_attention',
+    'dispatch_attention',
     'CrossAttnMask',
+    'CrossAttnMaskArg',
     'prepare_cross_attn',
     'cross_attention',
 ]
 
 ATTN_BACKENDS = ('eager', 'sdpa', 'varlen', 'flex')
 PREFIX_LM_ATTN_BACKENDS = ('eager', 'sdpa', 'flex')
-CROSS_ATTN_BACKENDS = ('eager', 'sdpa', 'varlen', 'flex')
 ATTN_BACKEND_ROLES = ('default', 'vision', 'audio', 'self', 'cross')
 
 
@@ -107,7 +107,56 @@ def parse_attn_backend_cfg(
                 resolve_attn_backend(val)
     return cfg
 
-has_sdpa = hasattr(F, 'scaled_dot_product_attention')
+
+def _set_attn_backends(
+        backend: Optional[AttnBackendArg],
+        *,
+        vision: Optional[torch.nn.Module] = None,
+        audio: Optional[torch.nn.Module] = None,
+        self_attn: Tuple[torch.nn.Module, ...] = (),
+        cross_attn: Optional[torch.nn.Module] = None,
+        cross_pools: Tuple[Optional[torch.nn.Module], ...] = (),
+) -> None:
+    """Route overrides to a model's towers. Validate explicit roles before changing any backend."""
+    cfg = parse_attn_backend_cfg(backend)
+    if cfg is None:
+        return
+
+    updates = []
+    for role, modules in (
+        ('vision', (vision,)),
+        ('audio', (audio,)),
+        ('self', self_attn),
+        ('cross', (cross_attn, *cross_pools)),
+    ):
+        override = getattr(cfg, role)
+        target = override if override is not None else cfg.default
+        if target is None:
+            continue
+        supported = False
+        for module in modules:
+            if module is None:
+                continue
+            # Decoder cross-attention is independent of its self-attention. Pools only do cross-attention.
+            is_decoder = role == 'cross' and module is cross_attn
+            setter = getattr(module, 'set_cross_attn_backend' if is_decoder else 'set_attn_backend', None)
+            if setter is None:
+                continue
+            if hasattr(module, 'supports_attn_backend') and not module.supports_attn_backend(target):
+                continue
+            updates.append((setter, target))
+            supported = True
+        if override is not None and not supported:
+            # Classic CLIP has no switchable native self-attention and accepts dense settings as a no-op.
+            if not self_attn and role in ('vision', 'self') and resolve_attn_backend(target) in ('sdpa', 'eager'):
+                continue
+            raise ValueError(f"attn_backend[{role!r}]={target!r} is not supported by this model.")
+
+    if not updates and cfg.default in ('varlen', 'flex') and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross)):
+        raise ValueError(f"attn_backend={cfg.default!r} is not supported by any tower or decoder on this model.")
+    for setter, target in updates:
+        setter(target)
+
 
 try:
     from torch.nn.attention.varlen import varlen_attn
@@ -126,58 +175,17 @@ except ImportError:
     flex_attention = None
     has_flex = False
 
-_compiled_flex = None
-_compiled_flex_padding_mask = None
-_compiled_prefix_lm_mask = None
-_compiled_packed_prefix_lm_mask = None
-_compiled_flex_cross_mask = None
-_compiler_disable = torch.compiler.disable if hasattr(torch, 'compiler') else (lambda fn: fn)
+# Dynamo specializes flex_attention on mask_mod's code. When supported, isolate
+# mask families so switching layouts does not exhaust the shared recompile limit
+# and fall back to materializing the full attention matrix.
+_ISOLATE_RECOMPILES = 'isolate_recompiles' in inspect.signature(torch.compile).parameters
 
 
-def _is_compiling() -> bool:
-    return hasattr(torch, 'compiler') and torch.compiler.is_compiling()
-
-
-def _get_compiled_flex():
-    global _compiled_flex
-    if _compiled_flex is None:
-        # Automatic dynamic shapes avoid recompiling per distinct NaFlex sequence length.
-        _compiled_flex = torch.compile(flex_attention)
-    return _compiled_flex
-
-
-def _get_compiled_flex_padding_mask():
-    global _compiled_flex_padding_mask
-    if _compiled_flex_padding_mask is None:
-        # dynamic=True avoids per-shape recompilation (and fallback to eager dense mask allocation)
-        # across varying NaFlex (B, P) shapes for a given (num_prefix_tokens, symmetric) configuration.
-        _compiled_flex_padding_mask = torch.compile(_build_flex_padding_mask_impl, dynamic=True)
-    return _compiled_flex_padding_mask
-
-
-def _get_compiled_prefix_lm_mask():
-    global _compiled_prefix_lm_mask
-    if _compiled_prefix_lm_mask is None:
-        _compiled_prefix_lm_mask = torch.compile(_build_prefix_lm_block_mask_impl, dynamic=True)
-    return _compiled_prefix_lm_mask
-
-
-def _get_compiled_packed_prefix_lm_mask():
-    global _compiled_packed_prefix_lm_mask
-    if _compiled_packed_prefix_lm_mask is None:
-        _compiled_packed_prefix_lm_mask = torch.compile(_build_packed_prefix_lm_block_mask_impl, dynamic=True)
-    return _compiled_packed_prefix_lm_mask
-
-
-def _get_compiled_flex_cross_mask():
-    global _compiled_flex_cross_mask
-    if _compiled_flex_cross_mask is None:
-        _compiled_flex_cross_mask = torch.compile(_build_flex_cross_mask_impl, dynamic=True)
-    return _compiled_flex_cross_mask
-
-
-def _flex_fn():
-    return flex_attention if _is_compiling() else _get_compiled_flex()
+@cache
+def _compiled_flex(mask_code):
+    if _ISOLATE_RECOMPILES:
+        return torch.compile(flex_attention, isolate_recompiles=True)
+    return torch.compile(flex_attention)
 
 
 def is_block_mask(attn_mask: Any) -> bool:
@@ -189,8 +197,8 @@ def resolve_attn_backend(
         supported: Tuple[str, ...] = ATTN_BACKENDS,
 ) -> str:
     """Resolve ``None`` / ``''`` / ``'auto'`` and validate backend name & PyTorch availability."""
-    if not backend or backend == 'auto':
-        return 'sdpa' if has_sdpa else 'eager'
+    if backend is None or backend in ('', 'auto'):
+        return 'sdpa'
     if backend not in ATTN_BACKENDS:
         raise ValueError(
             f"Unknown attn_backend {backend!r}, expected one of {ATTN_BACKENDS} or 'auto'."
@@ -199,8 +207,6 @@ def resolve_attn_backend(
         raise ValueError(
             f"attn_backend={backend!r} is not supported here, expected one of {supported} or 'auto'."
         )
-    if backend == 'sdpa' and not has_sdpa:
-        raise RuntimeError("attn_backend='sdpa' requires PyTorch >= 2.0 (F.scaled_dot_product_attention).")
     if backend == 'varlen' and not has_varlen:
         raise RuntimeError(
             "attn_backend='varlen' requires torch.nn.attention.varlen.varlen_attn with "
@@ -304,6 +310,25 @@ def unpack_tokens(x: torch.Tensor, meta: VarlenMeta) -> torch.Tensor:
     return out.reshape(meta.batch_size, meta.seq_len, *x.shape[1:])
 
 
+@cache
+def _compiled_mask(builder):
+    return torch.compile(builder, dynamic=True)
+
+
+def _build_block_mask(builder, first: torch.Tensor, *args) -> 'BlockMask':
+    """Fuse mask creation without allocating dense intermediates for each sequence length.
+
+    Keep the public builders outside the outer compiled graph to avoid Inductor CantSplit
+    errors on changing lengths. CPU only builds masks for inspection and parity tests.
+    """
+    if not has_flex:
+        raise RuntimeError("flex_attention is unavailable in this PyTorch build.")
+    if first.device.type == 'cpu':
+        return builder(first, *args)
+    with torch.no_grad():
+        return _compiled_mask(builder)(first, *args)
+
+
 def _build_flex_padding_mask_impl(
         valid: torch.Tensor,
         num_prefix_tokens: int = 0,
@@ -312,27 +337,21 @@ def _build_flex_padding_mask_impl(
     B, P = valid.shape
     N = P + num_prefix_tokens
 
-    if num_prefix_tokens:
+    def is_valid(b, idx):
+        if num_prefix_tokens:
+            return (idx < num_prefix_tokens) | valid[b, (idx - num_prefix_tokens).clamp(min=0)]
+        return valid[b, idx]
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        kv_ok = is_valid(b, kv_idx)
         if symmetric:
-            def mask_mod(b, h, q_idx, kv_idx):
-                kv_ok = (kv_idx < num_prefix_tokens) | valid[b, (kv_idx - num_prefix_tokens).clamp(min=0)]
-                q_ok = (q_idx < num_prefix_tokens) | valid[b, (q_idx - num_prefix_tokens).clamp(min=0)]
-                return (kv_ok & q_ok) | (q_idx == kv_idx)
-        else:
-            def mask_mod(b, h, q_idx, kv_idx):
-                return (kv_idx < num_prefix_tokens) | valid[b, (kv_idx - num_prefix_tokens).clamp(min=0)]
-    else:
-        if symmetric:
-            def mask_mod(b, h, q_idx, kv_idx):
-                return (valid[b, kv_idx] & valid[b, q_idx]) | (q_idx == kv_idx)
-        else:
-            def mask_mod(b, h, q_idx, kv_idx):
-                return valid[b, kv_idx]
+            return (kv_ok & is_valid(b, q_idx)) | (q_idx == kv_idx)
+        return kv_ok
 
     return create_block_mask(mask_mod, B, None, N, N, device=valid.device)
 
 
-@_compiler_disable
+@torch.compiler.disable
 def build_flex_padding_mask(
         valid: torch.Tensor,
         num_prefix_tokens: int = 0,
@@ -342,20 +361,8 @@ def build_flex_padding_mask(
 
     Leading prefix tokens are handled via index offset inside ``mask_mod`` rather than ``torch.cat`` / ``F.pad``
     to avoid Inductor lowering issues when ``torch.compile`` inlines computed buffers into ``flex_attention``.
-
-    Built via a separately compiled dynamic-shape helper outside any outer ``torch.compile`` graph:
-    - Fuses mask construction for eager callers (avoids multi-GiB dense temporaries at long sequence lengths
-      without per-shape recompilation for a given ``(num_prefix_tokens, symmetric)`` configuration).
-    - NOTE (revisit when upstream PyTorch Inductor bug is fixed): ``@torch.compiler.disable`` works around an
-      Inductor symbolic-shape ``CantSplit`` error on PyTorch 2.15 when ``create_block_mask`` is traced inside
-      an outer compiled model graph across changing sequence lengths.
     """
-    assert has_flex, "flex_attention is not available in this PyTorch version."
-    valid = valid.bool().contiguous()
-    if valid.device.type == 'cpu':
-        return _build_flex_padding_mask_impl(valid, num_prefix_tokens=num_prefix_tokens, symmetric=symmetric)
-    with torch.no_grad():
-        return _get_compiled_flex_padding_mask()(valid, num_prefix_tokens=num_prefix_tokens, symmetric=symmetric)
+    return _build_block_mask(_build_flex_padding_mask_impl, valid.bool().contiguous(), num_prefix_tokens, symmetric)
 
 
 def _build_prefix_lm_block_mask_impl(
@@ -372,7 +379,7 @@ def _build_prefix_lm_block_mask_impl(
     return create_block_mask(mask_mod, B, None, S, S, device=valid.device)
 
 
-@_compiler_disable
+@torch.compiler.disable
 def build_prefix_lm_block_mask(
         key_valid: torch.Tensor,
         prefix_len: int,
@@ -381,17 +388,8 @@ def build_prefix_lm_block_mask(
 
     Matches ``build_prefix_lm_mask``: prefix <-> prefix bidirectional, text -> text causal, text -> prefix,
     padding keys excluded via ``key_valid [B, S]``, diagonal forced True so no query row is fully masked.
-
-    Compiled separately with ``dynamic=True`` outside any outer ``torch.compile`` graph (fuses eager mask
-    construction; NOTE: revisit ``@torch.compiler.disable`` once upstream Inductor ``CantSplit`` bug is fixed).
     """
-    assert has_flex, "flex_attention is not available in this PyTorch version."
-    valid = key_valid.bool().contiguous()
-    P = int(prefix_len)
-    if valid.device.type == 'cpu':
-        return _build_prefix_lm_block_mask_impl(valid, P)
-    with torch.no_grad():
-        return _get_compiled_prefix_lm_mask()(valid, P)
+    return _build_block_mask(_build_prefix_lm_block_mask_impl, key_valid.bool().contiguous(), int(prefix_len))
 
 
 def _build_packed_prefix_lm_block_mask_impl(
@@ -411,7 +409,7 @@ def _build_packed_prefix_lm_block_mask_impl(
     return create_block_mask(mask_mod, B, None, T, T, device=k.device)
 
 
-@_compiler_disable
+@torch.compiler.disable
 def build_packed_prefix_lm_block_mask(
         prefix_lens: torch.Tensor,
         text_lens: torch.Tensor,
@@ -422,18 +420,10 @@ def build_packed_prefix_lm_block_mask(
     Matches ``build_packed_prefix_lm_mask`` without materializing a ``[B, 1, T, T]`` bool tensor:
     prefix queries ``[0, k_b)`` attend bidirectionally to ``[0, k_b)``, text queries ``[k_b, k_b + m_b)``
     attend to ``[0, q_idx]``, and trailing PAD queries attend only to themselves.
-
-    Compiled separately with ``dynamic=True`` outside any outer ``torch.compile`` graph (fuses eager mask
-    construction; NOTE: revisit ``@torch.compiler.disable`` once upstream Inductor ``CantSplit`` bug is fixed).
     """
-    assert has_flex, "flex_attention is not available in this PyTorch version."
     k = prefix_lens.to(dtype=torch.int64).contiguous()
     km = (k + text_lens.to(dtype=torch.int64)).contiguous()
-    T = int(seq_len)
-    if k.device.type == 'cpu':
-        return _build_packed_prefix_lm_block_mask_impl(k, km, T)
-    with torch.no_grad():
-        return _get_compiled_packed_prefix_lm_mask()(k, km, T)
+    return _build_block_mask(_build_packed_prefix_lm_block_mask_impl, k, km, int(seq_len))
 
 
 def _build_flex_cross_mask_impl(valid: torch.Tensor, q_len: int) -> 'BlockMask':
@@ -444,17 +434,9 @@ def _build_flex_cross_mask_impl(valid: torch.Tensor, q_len: int) -> 'BlockMask':
     )
 
 
-@_compiler_disable
+@torch.compiler.disable
 def _build_flex_cross_mask(valid: torch.Tensor, q_len: int) -> 'BlockMask':
-    # Separately compiled with dynamic=True outside outer torch.compile (revisit @_compiler_disable
-    # once upstream PyTorch Inductor CantSplit bug is fixed).
-    assert has_flex, "flex_attention is not available in this PyTorch version."
-    valid = valid.bool().contiguous()
-    q_len = int(q_len)
-    if valid.device.type == 'cpu':
-        return _build_flex_cross_mask_impl(valid, q_len)
-    with torch.no_grad():
-        return _get_compiled_flex_cross_mask()(valid, q_len)
+    return _build_block_mask(_build_flex_cross_mask_impl, valid.bool().contiguous(), int(q_len))
 
 
 def _eager_attention(
@@ -486,7 +468,40 @@ def _eager_attention(
 AttnMask = Union[torch.Tensor, VarlenMeta, 'BlockMask', None]
 
 
-def self_attention(
+def _varlen_attention(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_q: torch.Tensor,
+        cu_k: torch.Tensor,
+        max_q: int,
+        max_k: int,
+        scale: Optional[float],
+        is_causal: bool = False,
+) -> torch.Tensor:
+    """Run packed [tokens, heads, dim] attention with independent query and key lengths."""
+    # FlashAttention requires a multiple of eight. Preserve the unpadded logit scale.
+    head_dim = q.shape[-1]
+    pad = -head_dim % 8
+    if pad:
+        q = F.pad(q, (0, pad))
+        k = F.pad(k, (0, pad))
+        v = F.pad(v, (0, pad))
+        if scale is None:
+            scale = head_dim ** -0.5
+    out = varlen_attn(
+        q, k, v, cu_q, cu_k, max_q, max_k,
+        scale=scale, window_size=(-1, 0) if is_causal else (-1, -1),
+    )
+    return out[..., :head_dim] if pad else out
+
+
+def _check_dense_mask(attn_mask: AttnMask, backend: str) -> None:
+    if isinstance(attn_mask, VarlenMeta) or is_block_mask(attn_mask):
+        raise TypeError(f'{type(attn_mask).__name__} attn_mask is not supported by attn_backend={backend!r}.')
+
+
+def dispatch_attention(
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -496,11 +511,11 @@ def self_attention(
         is_causal: bool = False,
         scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """Dispatch self-attention over ``[B, H, N, D]`` (or packed ``[1, H, T, D]`` for ``varlen``)."""
+    """Dispatch attention over ``[B, H, N, D]`` (or packed ``[1, H, T, D]`` for ``varlen``)."""
     if backend == 'varlen' and isinstance(attn_mask, VarlenMeta):
         assert q.shape[0] == 1, 'varlen attention expects packed [1, H, T, D] inputs'
         assert dropout_p == 0., 'attention dropout not supported w/ varlen backend'
-        out = varlen_attn(
+        out = _varlen_attention(
             q[0].transpose(0, 1),
             k[0].transpose(0, 1),
             v[0].transpose(0, 1),
@@ -509,33 +524,26 @@ def self_attention(
             attn_mask.max_seqlen,
             attn_mask.max_seqlen,
             scale=scale,
-            window_size=(-1, 0) if is_causal else (-1, -1),
+            is_causal=is_causal,
         )
         return out.transpose(0, 1).unsqueeze(0)
 
     if backend == 'flex' and is_block_mask(attn_mask):
         assert dropout_p == 0., 'attention dropout not supported w/ flex backend'
-        assert not is_causal, 'is_causal not supported w/ flex backend; encode causality in the BlockMask'
-        return _flex_fn()(q, k, v, block_mask=attn_mask, scale=scale)
+        assert not is_causal, 'encode causality in the BlockMask'
+        if torch.compiler.is_compiling():
+            fn = flex_attention
+        else:
+            code = getattr(attn_mask.mask_mod, '__code__', None) if _ISOLATE_RECOMPILES else None
+            fn = _compiled_flex(code)
+        return fn(q, k, v, block_mask=attn_mask, scale=scale)
 
-    if isinstance(attn_mask, VarlenMeta) or is_block_mask(attn_mask):
-        raise TypeError(f'{type(attn_mask).__name__} attn_mask is not supported by attn_backend={backend!r}.')
-
-    if backend == 'eager':
-        return _eager_attention(
-            q, k, v,
-            attn_mask=attn_mask,
-            dropout_p=dropout_p,
-            is_causal=is_causal and attn_mask is None,
-            scale=scale,
-        )
-
-    return F.scaled_dot_product_attention(
-        q, k, v,
-        attn_mask=attn_mask,
-        dropout_p=dropout_p,
-        is_causal=is_causal and attn_mask is None,
-        scale=scale,
+    _check_dense_mask(attn_mask, backend)
+    # Unpacked varlen and flex calls fall back to SDPA for dense masks or unmasked inputs.
+    fn = _eager_attention if backend == 'eager' else F.scaled_dot_product_attention
+    return fn(
+        q, k, v, attn_mask=attn_mask, dropout_p=dropout_p,
+        is_causal=is_causal and attn_mask is None, scale=scale,
     )
 
 
@@ -553,17 +561,16 @@ class CrossAttnMask:
         self.varlen = varlen
         self._flex_masks: Dict[int, Any] = {}
 
-    @property
-    def batch_size(self) -> int:
-        return self.key_valid.shape[0]
-
     def sdpa_mask(self) -> torch.Tensor:
         return self.key_valid[:, None, None, :]
 
-    def flex_mask(self, q_len: int):
+    def flex_mask(self, q_len: int) -> 'BlockMask':
         if q_len not in self._flex_masks:
             self._flex_masks[q_len] = _build_flex_cross_mask(self.key_valid, q_len)
         return self._flex_masks[q_len]
+
+
+CrossAttnMaskArg = Union[CrossAttnMask, torch.Tensor, None]
 
 
 def prepare_cross_attn(
@@ -577,7 +584,7 @@ def prepare_cross_attn(
     projections and attention skip padding. Falls back to dense SDPA on CPU / fp32. When ``context_valid``
     is None (unpadded context), returns ``(context, None)`` for the unmasked fast path (unless ``'eager'``).
     """
-    resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+    resolved = resolve_attn_backend(backend)
     if context is None or context_valid is None:
         return context, None
     key_valid = guard_all_invalid_rows(context_valid)
@@ -595,7 +602,7 @@ def cross_attention(
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        mask: Union[CrossAttnMask, torch.Tensor, None] = None,
+        mask: CrossAttnMaskArg = None,
         backend: str = 'sdpa',
         dropout_p: float = 0.,
         scale: Optional[float] = None,
@@ -607,7 +614,7 @@ def cross_attention(
             B, H, T, D = q.shape
             meta = mask.varlen
             cu_q = torch.arange(0, (B + 1) * T, T, dtype=torch.int32, device=q.device)
-            out = varlen_attn(
+            out = _varlen_attention(
                 q.transpose(1, 2).reshape(B * T, H, D),
                 k[0].transpose(0, 1),
                 v[0].transpose(0, 1),
@@ -618,17 +625,10 @@ def cross_attention(
                 scale=scale,
             )
             return out.reshape(B, T, H, D).transpose(1, 2)
-        if mask.backend == 'flex' and q.shape[2] > 1 and dropout_p == 0.:
-            return _flex_fn()(q, k, v, block_mask=mask.flex_mask(q.shape[2]), scale=scale)
-        if mask.backend == 'eager':
-            return _eager_attention(q, k, v, attn_mask=mask.sdpa_mask(), dropout_p=dropout_p, scale=scale)
-        return F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask.sdpa_mask(), dropout_p=dropout_p, scale=scale,
-        )
+        backend = mask.backend
+        if backend == 'flex' and q.shape[2] > 1 and dropout_p == 0.:
+            mask = mask.flex_mask(q.shape[2])
+        else:
+            mask = mask.sdpa_mask()
 
-    if backend == 'eager':
-        return _eager_attention(q, k, v, attn_mask=mask, dropout_p=dropout_p, scale=scale)
-
-    return F.scaled_dot_product_attention(
-        q, k, v, attn_mask=mask, dropout_p=dropout_p, scale=scale,
-    )
+    return dispatch_attention(q, k, v, attn_mask=mask, backend=backend, dropout_p=dropout_p, scale=scale)

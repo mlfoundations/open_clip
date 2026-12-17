@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .attention import AttnBackendArg, parse_attn_backend_cfg
+from .attention import AttnBackendArg, _set_attn_backends
 from .model_traits import GENLAP_TRAITS
 from .audio.naflex_audio import AudioNaFlexCfg, MelPatchEmbed
 from .loss import fused_linear_cross_entropy
@@ -170,15 +170,7 @@ class NaFlexGenLap(nn.Module):
 
     @torch.jit.ignore
     def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
-        cfg = parse_attn_backend_cfg(backend)
-        if cfg is None:
-            return
-        for role in ('vision', 'audio', 'cross'):
-            if getattr(cfg, role) is not None:
-                raise ValueError(f"attn_backend[{role!r}] is not supported by NaFlexGenLap (use 'self' or 'default').")
-        target = cfg.self if cfg.self is not None else cfg.default
-        if target is not None:
-            self.trunk.set_attn_backend(target)
+        _set_attn_backends(backend, self_attn=(self.trunk,))
 
     def fsdp_shard_modules(self) -> List[Tuple[str, nn.Module]]:
         """``(name, module)`` pairs to wrap for FSDP / activation checkpointing (trunk blocks)."""
@@ -248,13 +240,10 @@ class NaFlexGenLap(nn.Module):
             # the first caption token is then predicted from the last *valid* audio token, not a padding slot.
             caption_loss_ce, caption_loss_z = packed_caption_loss(
                 self,
-                self.audio_embed(audio['patches'], audio['patch_coord'], audio['patch_valid']),
-                audio['patch_valid'],
-                build_audio_position_ids(
-                    audio['patch_coord'], audio['patch_valid'], text_valid, rope_1d=self.rope_1d,
-                ),
-                text,
-                text_valid,
+                self.audio_embed(audio['patches'], audio['patch_coord'], audio['patch_valid']), audio['patch_valid'],
+                build_audio_position_ids(audio['patch_coord'], audio['patch_valid'], text_valid,
+                                         rope_1d=self.rope_1d),
+                text, text_valid,
                 z_loss=caption_z_loss,
                 compute_dtype=caption_loss_compute_dtype,
                 chunk_size=caption_loss_chunk_size,

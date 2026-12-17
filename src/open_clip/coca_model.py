@@ -6,7 +6,7 @@ from torch.nn import functional as F
 import numpy as np
 from dataclasses import dataclass
 
-from .attention import AttnBackendArg, parse_attn_backend_cfg, resolve_attn_backend
+from .attention import AttnBackendArg, _set_attn_backends
 from .loss import fused_caption_loss
 from .model import CLIPTextCfg, CLIPVisionCfg, _build_vision_tower, _build_text_tower, _forward_tower_intermediates
 from .model_traits import COCA_TRAITS
@@ -266,73 +266,13 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
         self.text_decoder.set_grad_checkpointing(enable, impl=impl)
 
     def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
-        cfg = parse_attn_backend_cfg(backend)
-        if cfg is None:
-            return
-        if cfg.audio is not None:
-            raise ValueError("attn_backend['audio'] is not supported by CoCa.")
-
-        applied = False
-        if cfg.vision is not None:
-            if hasattr(self.visual, 'set_attn_backend'):
-                self.visual.set_attn_backend(cfg.vision)
-                applied = True
-            else:
-                raise ValueError(
-                    f"attn_backend['vision']={cfg.vision!r} is not supported by {type(self.visual).__name__}."
-                )
-        elif cfg.default is not None:
-            supports_v = (
-                self.visual.supports_attn_backend(cfg.default)
-                if hasattr(self.visual, 'supports_attn_backend')
-                else hasattr(self.visual, 'set_attn_backend')
-            )
-            if supports_v:
-                self.visual.set_attn_backend(cfg.default)
-                applied = True
-
-        s_backend = cfg.self if cfg.self is not None else cfg.default
-        if s_backend is not None:
-            s_applied = False
-            if hasattr(self.text, 'set_attn_backend'):
-                self.text.set_attn_backend(s_backend)
-                s_applied = True
-            if hasattr(self.text_decoder, 'set_attn_backend'):
-                self.text_decoder.set_attn_backend(s_backend)
-                s_applied = True
-            if s_applied:
-                applied = True
-            elif cfg.self is not None:
-                raise ValueError(
-                    f"attn_backend['self']={cfg.self!r} is not supported by this CoCa text tower/decoder."
-                )
-
-        c_backend = cfg.cross if cfg.cross is not None else cfg.default
-        if c_backend is not None:
-            c_applied = False
-            if hasattr(self.text_decoder, 'set_cross_attn_backend'):
-                self.text_decoder.set_cross_attn_backend(c_backend)
-                c_applied = True
-            if self.attn_pool is not None:
-                self.attn_pool.set_attn_backend(c_backend)
-                c_applied = True
-            if self.attn_pool_contrastive is not None:
-                self.attn_pool_contrastive.set_attn_backend(c_backend)
-                c_applied = True
-            if c_applied:
-                applied = True
-            elif cfg.cross is not None:
-                raise ValueError(
-                    f"attn_backend['cross']={cfg.cross!r} is not supported by this CoCa decoder."
-                )
-
-        if (
-            not applied
-            and cfg.default is not None
-            and resolve_attn_backend(cfg.default) in ('varlen', 'flex')
-            and not any((cfg.vision, cfg.audio, cfg.self, cfg.cross))
-        ):
-            raise ValueError(f"attn_backend={cfg.default!r} is not supported by any tower/decoder on this CoCa model.")
+        _set_attn_backends(
+            backend,
+            vision=self.visual,
+            self_attn=(self.text, self.text_decoder),
+            cross_attn=self.text_decoder,
+            cross_pools=(self.attn_pool, self.attn_pool_contrastive),
+        )
 
     def _encode_image(self, images, normalize: bool = True):
         out = self.visual(images)

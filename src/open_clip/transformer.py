@@ -9,18 +9,20 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .attention import (
-    CROSS_ATTN_BACKENDS,
+    AttnMask,
     CrossAttnMask,
+    CrossAttnMaskArg,
     VarlenMeta,
     _varlen_supported_device_dtype,
     build_flex_padding_mask,
     build_varlen_meta,
     cross_attention,
+    dispatch_attention,
     flex_supported,
+    guard_all_invalid_rows,
     pack_tokens,
     prepare_cross_attn,
     resolve_attn_backend,
-    self_attention,
     unpack_tokens,
     varlen_supported,
 )
@@ -42,11 +44,7 @@ def _text_valid_mask(text: torch.Tensor, pad_id: Optional[int], mask: Optional[t
         return torch.ones_like(text, dtype=torch.bool)
     else:
         valid = text != pad_id
-    # Keep one valid position in all-pad rows, without data-dependent control flow under compile.
-    empty = ~valid.any(dim=1, keepdim=True)
-    first = torch.zeros_like(valid)
-    first[:, 0] = True
-    return valid | (empty & first)
+    return guard_all_invalid_rows(valid)
 
 
 class PatchDropout(nn.Module):
@@ -194,7 +192,7 @@ class Attention(nn.Module):
             x: torch.Tensor,
             k_x: Optional[torch.Tensor] = None,
             v_x: Optional[torch.Tensor] = None,
-            attn_mask: Optional[torch.Tensor] = None,
+            attn_mask: CrossAttnMaskArg = None,
     ):
         N, L, C = x.shape
 
@@ -313,7 +311,7 @@ class AttentionalPooler(nn.Module):
         self.set_attn_backend(attn_backend)
 
     def set_attn_backend(self, backend: Optional[str] = None) -> None:
-        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        resolved = resolve_attn_backend(backend)
         self.attn_backend = resolved
         self.attn.use_sdpa = resolved != 'eager'
 
@@ -367,7 +365,7 @@ class ResidualAttentionBlock(nn.Module):
             q_x: torch.Tensor,
             k_x: Optional[torch.Tensor] = None,
             v_x: Optional[torch.Tensor] = None,
-            attn_mask: Optional[torch.Tensor] = None,
+            attn_mask: CrossAttnMaskArg = None,
     ):
         k_x = k_x if k_x is not None else q_x
         v_x = v_x if v_x is not None else q_x
@@ -382,7 +380,7 @@ class ResidualAttentionBlock(nn.Module):
             q_x: torch.Tensor,
             k_x: Optional[torch.Tensor] = None,
             v_x: Optional[torch.Tensor] = None,
-            attn_mask: Optional[torch.Tensor] = None,
+            attn_mask: CrossAttnMaskArg = None,
     ):
         k_x = self.ln_1_kv(k_x) if hasattr(self, "ln_1_kv") and k_x is not None else None
         v_x = self.ln_1_kv(v_x) if hasattr(self, "ln_1_kv") and v_x is not None else None
@@ -1086,7 +1084,7 @@ class ModernTextAttention(nn.Module):
             self,
             x: torch.Tensor,
             rope_embed: Optional[torch.Tensor] = None,
-            attn_mask: Any = None,
+            attn_mask: AttnMask = None,
             is_causal: bool = False,
             v_first: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -1108,7 +1106,7 @@ class ModernTextAttention(nn.Module):
         # while v stays bf16, which varlen_attn and flex_attention reject).
         q, k = q.to(v.dtype), k.to(v.dtype)
         # Causal mode passes is_causal (no mask tensor); bidirectional passes dense bias, VarlenMeta, or BlockMask.
-        out = self_attention(
+        out = dispatch_attention(
             q, k, v, attn_mask=attn_mask, backend=self.attn_backend, is_causal=is_causal,
         )
         out = out.transpose(1, 2).reshape(b, l, c)
@@ -1149,16 +1147,16 @@ class ModernTextCrossAttention(nn.Module):
         # Output gate driven by the text input, like ModernTextAttention.
         self.gate = nn.Linear(dim, dim, bias=gate_bias) if gated else None
         self.proj = nn.Linear(dim, dim, bias=bias)
-        self.attn_backend = resolve_attn_backend(attn_backend, supported=CROSS_ATTN_BACKENDS)
+        self.attn_backend = resolve_attn_backend(attn_backend)
 
     def set_attn_backend(self, backend: Optional[str] = None) -> None:
-        self.attn_backend = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        self.attn_backend = resolve_attn_backend(backend)
 
     def forward(
             self,
             x: torch.Tensor,
             context: torch.Tensor,
-            context_attn_mask: Any = None,
+            context_attn_mask: CrossAttnMaskArg = None,
     ) -> torch.Tensor:
         b, l, c = x.shape
         kb, n = context.shape[:2]
@@ -1236,7 +1234,7 @@ class ModernTextBlock(nn.Module):
             self,
             x: torch.Tensor,
             rope_embed: Optional[torch.Tensor] = None,
-            attn_mask: Optional[torch.Tensor] = None,
+            attn_mask: AttnMask = None,
             is_causal: bool = False,
             v_first: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -1317,11 +1315,11 @@ class ModernTextDecoderBlock(ModernTextBlock):
             self,
             x: torch.Tensor,
             rope_embed: Optional[torch.Tensor] = None,
-            attn_mask: Optional[torch.Tensor] = None,
+            attn_mask: AttnMask = None,
             is_causal: bool = False,
             v_first: Optional[torch.Tensor] = None,
             context: Optional[torch.Tensor] = None,
-            context_attn_mask: Optional[torch.Tensor] = None,
+            context_attn_mask: CrossAttnMaskArg = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         attn_out, v_first = self.attn(
             self.norm1(x), rope_embed=rope_embed, attn_mask=attn_mask, is_causal=is_causal, v_first=v_first,
@@ -1686,7 +1684,7 @@ class ModernTextTransformer(nn.Module):
             dtype: torch.dtype,
             num_prefix: int = 0,
             attention_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[bool, Any, torch.Tensor]:
+    ) -> Tuple[bool, AttnMask, torch.Tensor]:
         """Resolve attention inputs for this batch as ``(is_causal, attn_mask, valid)``.
 
         - ``"causal"``: defaults to ``is_causal=True`` with no mask tensor (right-padded captions; fused
@@ -2218,14 +2216,7 @@ def context_attn_mask_from_valid(context_valid: Optional[torch.Tensor]) -> Optio
     classic ``Attention`` module (bool and additive handled there too)."""
     if context_valid is None:
         return None
-    valid = context_valid.bool()
-    # branchless all-invalid guard: a fully masked row yields NaN attention on fused SDPA
-    # backends -- force one valid position instead (same policy as the decoders' _valid_mask)
-    empty = ~valid.any(dim=1, keepdim=True)
-    first = torch.zeros_like(valid)
-    first[:, 0] = True
-    valid = valid | (empty & first)
-    return valid[:, None, None, :]
+    return guard_all_invalid_rows(context_valid)[:, None, None, :]
 
 
 def _init_classic_resblocks(
@@ -2386,7 +2377,7 @@ class MultimodalTransformer(Transformer):
             self.grad_checkpointing = enable
 
     def set_cross_attn_backend(self, backend: Optional[str] = None) -> None:
-        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        resolved = resolve_attn_backend(backend)
         self.cross_attn_backend = resolved
         for block in self.cross_attn:
             block.attn.use_sdpa = resolved != 'eager'
@@ -2617,7 +2608,7 @@ class MultimodalDecoder(nn.Module):
             self.grad_checkpointing = enable
 
     def set_cross_attn_backend(self, backend: Optional[str] = None) -> None:
-        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        resolved = resolve_attn_backend(backend)
         self.cross_attn_backend = resolved
         for block in self.cross_attn:
             block.attn.use_sdpa = resolved != 'eager'
@@ -2718,9 +2709,7 @@ class ModernMultimodalDecoder(nn.Module):
         gate_bias_cfg = getattr(cfg, "gate_bias", None)
         gate_bias = attention_bias if gate_bias_cfg is None else bool(gate_bias_cfg)
         self.attn_backend = resolve_attn_backend(getattr(cfg, "attn_backend", None))
-        self.cross_attn_backend = resolve_attn_backend(
-            getattr(cfg, "cross_attn_backend", None), supported=CROSS_ATTN_BACKENDS,
-        )
+        self.cross_attn_backend = resolve_attn_backend(getattr(cfg, "cross_attn_backend", None))
         self.blocks = nn.ModuleList([
             ModernTextDecoderBlock(
                 cfg.width,
@@ -2881,8 +2870,7 @@ class ModernMultimodalDecoder(nn.Module):
             if self.grad_checkpointing and not torch.jit.is_scripting():
                 x, v_first = checkpoint(
                     block, x, rope_embed, attn_mask, is_causal, v_first, context, context_attn_mask,
-                    use_reentrant=False,
-                )
+                    use_reentrant=False)
             else:
                 x, v_first = block(
                     x, rope_embed=rope_embed, attn_mask=attn_mask, is_causal=is_causal, v_first=v_first,
@@ -2919,7 +2907,7 @@ class ModernMultimodalDecoder(nn.Module):
             block.attn.set_attn_backend(resolved)
 
     def set_cross_attn_backend(self, backend: Optional[str] = None) -> None:
-        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        resolved = resolve_attn_backend(backend)
         self.cross_attn_backend = resolved
         for block in self.blocks:
             if block.xattn is not None:
@@ -2982,9 +2970,7 @@ class ModernMultimodalTransformer(nn.Module):
         gate_bias_cfg = getattr(cfg, "gate_bias", None)
         gate_bias = attention_bias if gate_bias_cfg is None else bool(gate_bias_cfg)
         self.attn_backend = resolve_attn_backend(getattr(cfg, "attn_backend", None))
-        self.cross_attn_backend = resolve_attn_backend(
-            getattr(cfg, "cross_attn_backend", None), supported=CROSS_ATTN_BACKENDS,
-        )
+        self.cross_attn_backend = resolve_attn_backend(getattr(cfg, "cross_attn_backend", None))
         self.blocks = nn.ModuleList([
             ModernTextDecoderBlock(
                 cfg.width,
@@ -3057,8 +3043,7 @@ class ModernMultimodalTransformer(nn.Module):
             if self.grad_checkpointing and not torch.jit.is_scripting():
                 x, v_first = checkpoint(
                     block, x, rope_embed, None, True, v_first, context, context_attn_mask,
-                    use_reentrant=False,
-                )
+                    use_reentrant=False)
             else:
                 x, v_first = block(
                     x, rope_embed=rope_embed, attn_mask=None, is_causal=True, v_first=v_first,
@@ -3085,7 +3070,7 @@ class ModernMultimodalTransformer(nn.Module):
             block.attn.set_attn_backend(resolved)
 
     def set_cross_attn_backend(self, backend: Optional[str] = None) -> None:
-        resolved = resolve_attn_backend(backend, supported=CROSS_ATTN_BACKENDS)
+        resolved = resolve_attn_backend(backend)
         self.cross_attn_backend = resolved
         for block in self.blocks:
             if block.xattn is not None:

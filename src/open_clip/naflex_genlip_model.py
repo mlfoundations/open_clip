@@ -26,10 +26,10 @@ attention over the image patches.
 Differences from the reference (by design): the image side reuses open_clip's NaFlex data pipeline with a
 timm-``NaFlexVit``-style linear patch embedding on pre-patchified inputs, and there is **no** cross-sample
 sequence packing -- a batch is a set of padded rows, each row ``[one image's patches ; its caption tokens]``.
-Attention uses torch SDPA with a dense per-sample boolean prefix-LM mask.
+Attention defaults to SDPA with a dense prefix-LM mask and optionally uses FlexAttention block masks.
 """
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -41,16 +41,17 @@ except ImportError:
     DropPath = None
 
 from .attention import (
-    AttnBackendArg,
     PREFIX_LM_ATTN_BACKENDS,
+    AttnBackendArg,
+    AttnMask,
+    _set_attn_backends,
     build_flex_padding_mask,
     build_packed_prefix_lm_block_mask,
     build_prefix_lm_block_mask,
+    dispatch_attention,
     flex_supported,
     guard_all_invalid_rows,
-    parse_attn_backend_cfg,
     resolve_attn_backend,
-    self_attention,
 )
 from .layers import LayerNormFp32, RmsNormFp32
 from .model_traits import GENLIP_TRAITS
@@ -367,7 +368,7 @@ def prefix_residual(
 # Attention / FFN / blocks
 # ---------------------------------------------------------------------------------------------------------------------
 class GenLipAttention(nn.Module):
-    """Multi-head self-attention with optional gating, MRoPE, and an SDPA backend."""
+    """Multi-head self-attention with optional gating, MRoPE, and prefix-LM masking."""
 
     def __init__(
             self,
@@ -417,7 +418,7 @@ class GenLipAttention(nn.Module):
     def forward(
             self,
             x: torch.Tensor,
-            attn_mask: Any,
+            attn_mask: AttnMask,
             cos: torch.Tensor,
             sin: torch.Tensor,
             prefix_tokens: PrefixTokens = None,
@@ -444,7 +445,7 @@ class GenLipAttention(nn.Module):
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
         q, k = q.to(v.dtype), k.to(v.dtype)
 
-        attn_out = self_attention(q, k, v, attn_mask=attn_mask, backend=self.attn_backend)  # (B, H, S, head_dim)
+        attn_out = dispatch_attention(q, k, v, attn_mask=attn_mask, backend=self.attn_backend)  # (B, H, S, head_dim)
         attn_out = attn_out.transpose(1, 2)  # (B, S, H, head_dim)
 
         if self.gated_attention:
@@ -538,7 +539,7 @@ class GenLipBlock(nn.Module):
     def forward(
             self,
             x: torch.Tensor,
-            attn_mask: Optional[torch.Tensor],
+            attn_mask: AttnMask,
             cos: torch.Tensor,
             sin: torch.Tensor,
             prefix_tokens: PrefixTokens = None,
@@ -582,7 +583,7 @@ class GenLipTrunk(nn.Module):
     def forward(
             self,
             x: torch.Tensor,
-            attn_mask: Optional[torch.Tensor],
+            attn_mask: AttnMask,
             cos: torch.Tensor,
             sin: torch.Tensor,
             prefix_tokens: PrefixTokens = None,
@@ -720,7 +721,7 @@ def build_prefix_lm_attn_mask(
         patch_valid: torch.Tensor,
         text_valid: torch.Tensor,
         attn_backend: str = 'sdpa',
-) -> Any:
+) -> AttnMask:
     """Prefix-LM mask for ``[prefix ; text]`` rows: FlexAttention ``BlockMask`` for ``'flex'``, else dense bool."""
     if attn_backend == 'flex' and flex_supported(patch_valid):
         key_valid = torch.cat([patch_valid.bool(), text_valid.bool()], dim=1)
@@ -758,7 +759,7 @@ def pack_prefix_sequence(
         text_valid: torch.Tensor,
         seq_len: Optional[int] = None,
         attn_backend: str = 'sdpa',
-) -> Tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor, AttnMask, torch.Tensor, torch.Tensor]:
     """Compact each row to ``[valid prefix ; valid text ; PAD]`` (drops the padding between prefix and text).
 
     Assumes valid tokens are front-contiguous (the NaFlex collate / variable-text collate pad at the end).
@@ -861,11 +862,12 @@ def packed_caption_loss(
     )
 
 
-def build_patch_attn_mask(patch_valid: torch.Tensor, attn_backend: str = 'sdpa') -> Any:
+def build_patch_attn_mask(patch_valid: torch.Tensor, attn_backend: str = 'sdpa') -> AttnMask:
     """Bidirectional patch mask: FlexAttention ``BlockMask`` for ``'flex'``, else compact ``(B, 1, 1, Ni)`` bool."""
+    valid = guard_all_invalid_rows(patch_valid)
     if attn_backend == 'flex' and flex_supported(patch_valid):
-        return build_flex_padding_mask(guard_all_invalid_rows(patch_valid))
-    return patch_valid.bool()[:, None, None, :]
+        return build_flex_padding_mask(valid)
+    return valid[:, None, None, :]
 
 
 def build_image_position_ids(patch_coord: torch.Tensor, patch_valid: torch.Tensor) -> torch.Tensor:
@@ -995,15 +997,7 @@ class NaFlexGenLipVisualAdapter(nn.Module):
 
     @torch.jit.ignore
     def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
-        cfg = parse_attn_backend_cfg(backend)
-        if cfg is None:
-            return
-        for role in ('vision', 'audio', 'cross'):
-            if getattr(cfg, role) is not None:
-                raise ValueError(f"attn_backend[{role!r}] is not supported by NaFlexGenLip (use 'self' or 'default').")
-        target = cfg.self if cfg.self is not None else cfg.default
-        if target is not None:
-            self.trunk.set_attn_backend(target)
+        _set_attn_backends(backend, self_attn=(self.trunk,))
 
     @torch.jit.ignore
     def no_weight_decay(self):
@@ -1108,15 +1102,7 @@ class NaFlexGenLip(nn.Module):
 
     @torch.jit.ignore
     def set_attn_backend(self, backend: Optional[AttnBackendArg] = None) -> None:
-        cfg = parse_attn_backend_cfg(backend)
-        if cfg is None:
-            return
-        for role in ('vision', 'audio', 'cross'):
-            if getattr(cfg, role) is not None:
-                raise ValueError(f"attn_backend[{role!r}] is not supported by NaFlexGenLip (use 'self' or 'default').")
-        target = cfg.self if cfg.self is not None else cfg.default
-        if target is not None:
-            self.trunk.set_attn_backend(target)
+        _set_attn_backends(backend, self_attn=(self.trunk,))
 
     def fsdp_shard_modules(self) -> List[Tuple[str, nn.Module]]:
         """``(name, module)`` pairs to wrap individually for FSDP / activation checkpointing.

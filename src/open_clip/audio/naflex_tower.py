@@ -11,8 +11,7 @@ from typing import Dict, Optional
 import torch
 import torch.nn as nn
 
-from ..attention import resolve_attn_backend
-from ..timm_model import _timm_trunk_supports_attn_backend
+from ..timm_model import _prepare_timm_attn_backend, _set_timm_attn_backend, _timm_trunk_supports_attn_backend
 from .config import CLIPAudioCfg
 
 
@@ -40,25 +39,11 @@ class NaFlexAudioEncoder(nn.Module):
         # setdefault so an explicit naflexvit_cfg override still wins.
         if "patchify_channels_last" in getattr(NaFlexVitCfg, "__dataclass_fields__", {}):
             vit_kwargs.setdefault("patchify_channels_last", False)
-        legacy_timm_attn_backend = None
-        if audio_cfg.attn_backend is not None:
-            vit_kwargs["attn_backend"] = audio_cfg.attn_backend
-        if vit_kwargs.get("attn_backend") is not None:
-            resolved_backend = resolve_attn_backend(vit_kwargs["attn_backend"])
-            if "attn_backend" not in getattr(NaFlexVitCfg, "__dataclass_fields__", {}):
-                if resolved_backend in ("varlen", "flex"):
-                    raise RuntimeError(
-                        f"attn_backend={resolved_backend!r} requires a timm version with "
-                        "NaFlexVit attn_backend support."
-                    )
-                vit_kwargs.pop("attn_backend", None)
-                legacy_timm_attn_backend = resolved_backend
+        legacy_backend = _prepare_timm_attn_backend("naflexvit", vit_kwargs, audio_cfg.attn_backend)
         vit_cfg = NaFlexVitCfg(**vit_kwargs)
         self.vit = NaFlexVit(vit_cfg, in_chans=audio_cfg.in_chans, num_classes=0)
-        if legacy_timm_attn_backend is not None:
-            for m in self.vit.modules():
-                if hasattr(m, "fused_attn"):
-                    m.fused_attn = legacy_timm_attn_backend != "eager"
+        if legacy_backend is not None:
+            _set_timm_attn_backend(self.vit, legacy_backend)
         self.embed_dim = vit_cfg.embed_dim
 
     @torch.jit.ignore
@@ -72,17 +57,7 @@ class NaFlexAudioEncoder(nn.Module):
 
     @torch.jit.ignore
     def set_attn_backend(self, backend: Optional[str] = None) -> None:
-        if hasattr(self.vit, "set_attn_backend"):
-            self.vit.set_attn_backend(backend)
-            return
-        resolved = resolve_attn_backend(backend)
-        if resolved in ("varlen", "flex"):
-            raise RuntimeError(
-                f"attn_backend={resolved!r} requires a timm version with NaFlexVit attn_backend support."
-            )
-        for m in self.vit.modules():
-            if hasattr(m, "fused_attn"):
-                m.fused_attn = resolved != "eager"
+        _set_timm_attn_backend(self.vit, backend)
 
     @torch.jit.ignore
     def no_weight_decay(self):
@@ -109,13 +84,9 @@ class NaFlexAudioEncoder(nn.Module):
             audio: Dict[str, torch.Tensor],
             device: Optional[torch.device] = None,
     ) -> Dict[str, torch.Tensor]:
-        keys = ("patches", "patch_coord")
+        patch = {k: audio[k] for k in ("patches", "patch_coord")}
+        if audio.get("patch_valid") is not None:
+            patch["patch_valid"] = audio["patch_valid"]
         if device is not None:
-            patch = {k: audio[k].to(device) for k in keys}
-            if audio.get("patch_valid") is not None:
-                patch["patch_valid"] = audio["patch_valid"].to(device)
-        else:
-            patch = {k: audio[k] for k in keys}
-            if audio.get("patch_valid") is not None:
-                patch["patch_valid"] = audio["patch_valid"]
+            patch = {k: v.to(device) for k, v in patch.items()}
         return {"embedding": self.vit(patch)}  # NaFlexVit(dict) -> [B, embed_dim] pooled
