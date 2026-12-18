@@ -122,10 +122,13 @@ class ClipLoss(nn.Module):
 
         return logits_per_image, logits_per_text
 
-    def _cross_entropy(self, logits, labels):
-        if self.contrastive_loss_compute_dtype is not None:
-            logits = logits.to(self.contrastive_loss_compute_dtype)
-        return F.cross_entropy(logits, labels)
+    def _contrastive_loss(self, logits_per_image, logits_per_text, labels):
+        # Cast one direction at a time and keep the original logits for distillation.
+        dtype = self.contrastive_loss_compute_dtype
+        return (
+            F.cross_entropy(logits_per_image.to(dtype=dtype), labels) +
+            F.cross_entropy(logits_per_text.to(dtype=dtype), labels)
+        ) / 2
 
     def forward(
             self,
@@ -145,10 +148,7 @@ class ClipLoss(nn.Module):
 
         labels = self.get_ground_truth(device, logits_per_image.shape[0])
 
-        total_loss = (
-            self._cross_entropy(logits_per_image, labels) +
-            self._cross_entropy(logits_per_text, labels)
-        ) / 2
+        total_loss = self._contrastive_loss(logits_per_image, logits_per_text, labels)
 
         return {"contrastive_loss": total_loss} if output_dict else total_loss
 
@@ -289,10 +289,7 @@ class DistillClipLoss(ClipLoss):
 
         labels = self.get_ground_truth(image_features.device, logits_per_image.shape[0])
 
-        contrastive_loss = (
-            self._cross_entropy(logits_per_image, labels) +
-            self._cross_entropy(logits_per_text, labels)
-        ) / 2
+        contrastive_loss = self._contrastive_loss(logits_per_image, logits_per_text, labels)
 
         distill_loss = (
             self.dist_loss(dist_logits_per_image, logits_per_image) +

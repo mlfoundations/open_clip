@@ -126,6 +126,19 @@ def test_contrastive_loss_compute_dtype_default_preserves_model_dtype():
     torch.testing.assert_close(actual_fp32, expected_fp32, rtol=0, atol=0)
 
 
+def test_contrastive_loss_compute_dtype_leaves_distillation_unchanged():
+    generator = torch.Generator().manual_seed(7)
+    image, text, teacher_image, teacher_text = torch.randn(4, 16, 8, generator=generator).bfloat16()
+    scale = torch.tensor(1.0)
+    inputs = (image, text, scale, teacher_image, teacher_text, scale)
+    _, expected = loss_module.DistillClipLoss()(*inputs)
+    contrastive, distill = loss_module.DistillClipLoss(contrastive_loss_compute_dtype="float32")(*inputs)
+
+    assert contrastive.dtype == torch.float32
+    assert distill.dtype == torch.bfloat16
+    torch.testing.assert_close(distill, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("kind", ["clip", "distill", "coca"])
 def test_contrastive_loss_compute_dtype_float32_prevents_fp16_overflow(kind):
     """Explicit float32 compute mode avoids fp16 CE overflow at large batch sizes."""
