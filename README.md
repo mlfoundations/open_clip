@@ -3,6 +3,10 @@
 [[Paper]](https://arxiv.org/abs/2212.07143) [[Citations]](#citing) [[Clip Colab]](https://colab.research.google.com/github/mlfoundations/open_clip/blob/main/docs/Interacting_with_open_clip.ipynb) [[Coca Colab]](https://colab.research.google.com/github/mlfoundations/open_clip/blob/main/docs/Interacting_with_open_coca.ipynb)
 [![pypi](https://img.shields.io/pypi/v/open_clip_torch.svg)](https://pypi.python.org/pypi/open_clip_torch)
 
+<p align="center">
+  <b>English</b> · <a href="https://github.com/mlfoundations/open_clip/blob/main/README.zh.md">简体中文</a>
+</p>
+
 > **Versions**
 >
 > - **4.x** is the current release line, developed on `main`. 4.2.1 is the first 4.x release on PyPI; earlier 4.x version numbers were development versions only.
