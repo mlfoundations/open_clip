@@ -8,14 +8,14 @@ from open_clip import loss as loss_module
 def test_all_gather_with_grad_uses_functional_collective(monkeypatch):
     calls = []
 
-    def fake_all_gather_tensor_autograd(tensor, gather_dim, group):
+    def fake_gather(tensor, gather_dim, group):
         calls.append((tensor, gather_dim, group))
         return torch.cat([tensor, tensor + 1], dim=0)
 
     monkeypatch.setattr(
         loss_module,
         "dist_fcol",
-        SimpleNamespace(all_gather_tensor_autograd=fake_all_gather_tensor_autograd),
+        SimpleNamespace(all_gather_single=fake_gather),
     )
 
     x = torch.randn(2, 3).t()
@@ -26,7 +26,22 @@ def test_all_gather_with_grad_uses_functional_collective(monkeypatch):
     assert calls[0][1] == 0
 
 
+def test_all_reduce_with_grad_uses_functional_collective(monkeypatch):
+    def fake_reduce(tensor, op, group):
+        assert op == "sum"
+        assert group is torch.distributed.group.WORLD
+        return 2 * tensor
+
+    monkeypatch.setattr(loss_module, "dist_fcol", SimpleNamespace(all_reduce=fake_reduce))
+    x = torch.randn(2, 3, requires_grad=True)
+    loss_module._all_reduce_with_grad(x).sum().backward()
+    torch.testing.assert_close(x.grad, torch.full_like(x, 2))
+
+
 def test_all_gather_with_grad_falls_back_to_distributed_nn(monkeypatch):
+    import torch.distributed.nn
+
+    monkeypatch.setattr(loss_module, "_legacy_gather", None)
     monkeypatch.setattr(loss_module, "dist_fcol", None)
     monkeypatch.setattr(
         torch.distributed.nn,
