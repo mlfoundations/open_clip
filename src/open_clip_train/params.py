@@ -572,7 +572,8 @@ def parse_args(args):
              "--torchcompile-strategy blocks (recompute already stays eager there).",
     )
     parser.add_argument(
-        "--accum-freq", type=int, default=1, help="Update the model every --acum-freq steps."
+        "--accum-freq", type=int, default=1,
+        help="Update the model every N batches. Values <= 1 disable gradient accumulation.",
     )
     parser.add_argument(
         "--device", default="cuda", type=str, help="Accelerator to use."
@@ -689,15 +690,16 @@ def parse_args(args):
         "--log-every-n-steps",
         type=int,
         default=100,
-        help="Log every n steps to the console (the human-readable line).",
+        help="Log training progress to the console every N optimizer steps. Values <= 0 disable step logs.",
     )
     parser.add_argument(
         "--log-metric-every-n-steps",
         type=int,
         default=10,
-        help="Log scalars to tensorboard/wandb every n steps (denser than the console for smooth curves). "
-             "Set 1 to log every step. The loss is all-reduced across ranks here so the logged value is the "
-             "global mean of the per-rank losses.",
+        help="Log training metrics to TensorBoard, W&B or Trackio every N optimizer steps. "
+             "Set 1 to log every step. Values <= 0 disable step metrics. "
+             "Logged losses are averaged across ranks. Disable both intervals to skip training loss "
+             "reductions and epoch loss summaries.",
     )
     parser.add_argument(
         "--train-loss-ema-samples",
@@ -970,6 +972,9 @@ def parse_args(args):
     )
 
     args = parser.parse_args(args)
+    args.accum_freq = max(1, args.accum_freq)
+    args.log_every_n_steps = max(0, args.log_every_n_steps)
+    args.log_metric_every_n_steps = max(0, args.log_metric_every_n_steps)
 
     # Guard here (not just in NaFlexBatchScheduler) so the collate-only variable-text paths that bypass the
     # scheduler (standard CLAP / synthetic / plain CLIP) also reject non-positive values.

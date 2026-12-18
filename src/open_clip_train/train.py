@@ -348,10 +348,11 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
     end = time.time()
     num_samples = 0
     ema_samples = getattr(args, "train_loss_ema_samples", 0)
-    metric_every = max(1, getattr(args, "log_metric_every_n_steps", args.log_every_n_steps))
+    console_every = args.log_every_n_steps
+    metric_every = getattr(args, "log_metric_every_n_steps", console_every)
     wb = get_wandb_backend(args)  # wandb or trackio (same API), or None
     # Global samples observed at the previous EMA update (seeded from the persistent counter so the EMA horizon
-    # stays continuous across epochs); the EMA decays by the sample delta between metric logs.
+    # stays continuous across epochs); the EMA decays by the sample delta between log updates.
     prev_metric_samples = state.samples_seen
     for i, batch in enumerate(dataloader):
         i_accum = i // args.accum_freq
@@ -390,10 +391,10 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
         state.global_step = step + 1
         state.samples_seen += step_batch_size * args.world_size
         last_batch = batch_count == num_batches_per_epoch
-        is_console_step = (i_accum % args.log_every_n_steps == 0) or last_batch
-        is_metric_step = (i_accum % metric_every == 0) or is_console_step
+        is_console_step = console_every and (i_accum % console_every == 0 or last_batch)
+        is_metric_step = metric_every and (i_accum % metric_every == 0 or last_batch)
 
-        if is_metric_step:
+        if is_console_step or is_metric_step:
             reduced = reduce_losses_for_logging(losses, args.world_size)
 
             if is_master(args):
@@ -414,31 +415,28 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
                 samples_per_second_per_gpu = step_batch_size / batch_time_m.val
                 learning_rate = get_learning_rate(optimizer)
 
-                # Raw scalars to tensorboard/wandb at the (dense) metric cadence (see the per-loss block below).
-                log_data = {
-                    "data_time": data_time_m.val,
-                    "batch_time": batch_time_m.val,
-                    "samples_per_second": samples_per_second,
-                    "samples_per_second_per_gpu": samples_per_second_per_gpu,
-                    "logit_scale": logit_scale_scalar,
-                    "lr": learning_rate,
-                }
-                if logit_bias_scalar is not None:
-                    log_data["logit_bias"] = logit_bias_scalar
-                # Raw current value only -- dashboards do their own smoothing, so the EMA stays console-only (add
-                # train/<loss>_ema behind an explicit flag if a deterministic logged series is ever wanted). The
-                # epoch running average is NOT logged per-step (half-formed mid-epoch); it goes out once per epoch.
-                for name, m in losses_m.items():
-                    log_data[name] = m.val
-                log_data = {"train/" + name: val for name, val in log_data.items()}
+                if is_metric_step and (tb_writer is not None or wb is not None):
+                    log_data = {
+                        "data_time": data_time_m.val,
+                        "batch_time": batch_time_m.val,
+                        "samples_per_second": samples_per_second,
+                        "samples_per_second_per_gpu": samples_per_second_per_gpu,
+                        "logit_scale": logit_scale_scalar,
+                        "lr": learning_rate,
+                    }
+                    if logit_bias_scalar is not None:
+                        log_data["logit_bias"] = logit_bias_scalar
+                    for name, m in losses_m.items():
+                        log_data[name] = m.val
+                    log_data = {"train/" + name: val for name, val in log_data.items()}
 
-                if tb_writer is not None:
-                    for name, val in log_data.items():
-                        tb_writer.add_scalar(name, val, step)
+                    if tb_writer is not None:
+                        for name, val in log_data.items():
+                            tb_writer.add_scalar(name, val, step)
 
-                if wb is not None:
-                    log_data['step'] = step  # for backwards compatibility
-                    wb.log(log_data, step=step)
+                    if wb is not None:
+                        log_data['step'] = step  # for backwards compatibility
+                        wb.log(log_data, step=step)
 
                 # Console at the (sparse) cadence. Parentheses show the cross-epoch EMA trend (the epoch average
                 # moves to the End-epoch summary line); falls back to the epoch avg when the EMA is disabled.
@@ -458,7 +456,7 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
                         f"Logit Scale: {logit_scale_scalar:.3f} " + loss_log
                     )
 
-                # reset batch / data time meters per metric window
+                # reset batch / data time meters per logging window
                 batch_time_m.reset()
                 data_time_m.reset()
     # end for

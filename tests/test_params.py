@@ -3,6 +3,17 @@ import pytest
 from open_clip_train.params import parse_args
 
 
+@pytest.mark.parametrize("value,accum,interval", [(-1, 1, 0), (0, 1, 0), (1, 1, 1), (7, 7, 7)])
+def test_training_intervals(value, accum, interval):
+    args = parse_args([
+        "--accum-freq", str(value),
+        "--log-every-n-steps", str(value),
+        "--log-metric-every-n-steps", str(value),
+    ])
+    assert args.accum_freq == accum
+    assert args.log_every_n_steps == args.log_metric_every_n_steps == interval
+
+
 def test_distributed_clip_flags_are_optional():
     defaults = parse_args([])
     assert defaults.local_loss and defaults.gather_with_grad
