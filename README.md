@@ -297,6 +297,23 @@ If you use `ClipLoss` directly, pass `rank` and `world_size` and call backward o
 each rank's local mean loss. DDP averages the parameter gradients across ranks.
 For logging, average the detached losses across ranks as the trainers do.
 
+#### Distributed SigLIP loss
+
+With `--siglip`, each rank scores local image or audio features against all text features.
+Use equal batch sizes on all ranks. Choose the text exchange with `--loss-dist-impl`.
+
+| Mode | How text features reach each rank |
+| --- | --- |
+| `gather` (default) | Gather all text features once. Score the local block once and use the other blocks as negatives. |
+| `bidir` | Exchange blocks with both neighbours using point-to-point operations. |
+| `a2a` (experimental) | Pack both directions of the ring into one all-to-all per round. |
+| `permute` (experimental, PyTorch 2.16+) | Send one block clockwise while scoring the current block. |
+
+The experimental modes are available for evaluation at scale. Compare step time and peak
+memory on your own topology. The deprecated names `reduce` and `shift` select `gather`
+and `bidir`, respectively. Use `--siglip-chunk-size` to limit the number of image or
+audio rows scored at once in any mode.
+
 #### Epochs
 
 For larger datasets (eg Laion2B), we recommend setting `--train-num-samples` to a lower value than the full epoch, for example `--train-num-samples 135646078` to 1/16 of an epoch in conjunction with `--dataset-resampled` to do sampling with replacement. This allows having frequent checkpoints to evaluate more often.

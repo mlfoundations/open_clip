@@ -27,16 +27,51 @@ def test_all_gather_with_grad_uses_functional_collective(monkeypatch):
     assert calls[0][1] == 0
 
 
-def test_all_reduce_with_grad_uses_functional_collective(monkeypatch):
-    def fake_reduce(tensor, op, group):
-        assert op == "sum"
-        assert group is torch.distributed.group.WORLD
-        return 2 * tensor
+@pytest.mark.parametrize("old,new", [("reduce", "gather"), ("shift", "bidir")])
+def test_siglip_deprecated_exchange(old, new):
+    with pytest.warns(FutureWarning, match=f"deprecated.*{new}"):
+        loss = loss_module.SigLipLoss(dist_impl=old)
+    assert loss.dist_impl == new
 
-    monkeypatch.setattr(loss_module, "dist_fcol", SimpleNamespace(all_reduce=fake_reduce))
-    x = torch.randn(2, 3, requires_grad=True)
-    loss_module._all_reduce_with_grad(x).sum().backward()
-    torch.testing.assert_close(x.grad, torch.full_like(x, 2))
+
+def test_siglip_permute_requires_public_collectives(monkeypatch):
+    monkeypatch.setattr(loss_module, "dist_fcol", None)
+    with pytest.raises(RuntimeError, match="2.16"):
+        loss_module.SigLipLoss(dist_impl="permute")
+
+
+@pytest.mark.parametrize("impl", ["gather", "permute", "a2a"])
+def test_siglip_scores_each_block_once(monkeypatch, impl):
+    # Simulate rank 0 of 4. Each text block is filled with its source rank.
+    blocks = [torch.full((2, 3), float(rank)) for rank in range(4)]
+    calls = []
+
+    def score(image, text, scale, bias, negative_only=False):
+        rank = int(text[0, 0])
+        torch.testing.assert_close(text, blocks[rank])
+        calls.append((rank, negative_only))
+        return torch.tensor(0.)
+
+    def permute(x, destinations, group):
+        assert destinations == [1, 2, 3, 0]
+        assert x.shape == (6,)
+        return (x - 1) % 4
+
+    def all_to_all(x, output_splits, input_splits, group):
+        if len(x) == 4:
+            assert input_splits == output_splits == [0, 2, 0, 2]
+            return torch.cat((blocks[1], blocks[3]))
+        # Forward the block from the left to the right for the final hop.
+        assert input_splits == [0, 2, 0, 0] and output_splits == [0, 0, 0, 2]
+        torch.testing.assert_close(x, blocks[3])
+        return blocks[2]
+
+    monkeypatch.setattr(loss_module, "_all_gather_with_grad", lambda x: torch.cat(blocks))
+    monkeypatch.setattr(loss_module, "dist_fcol", SimpleNamespace(permute_tensor=permute, all_to_all_single=all_to_all))
+    loss = loss_module.SigLipLoss(rank=0, world_size=4, dist_impl=impl)
+    monkeypatch.setattr(loss, "_loss", score)
+    loss(blocks[0], blocks[0], torch.tensor(1.), None)
+    assert sorted(calls) == [(0, False), (1, True), (2, True), (3, True)]
 
 
 def test_all_gather_with_grad_falls_back_to_distributed_nn(monkeypatch):

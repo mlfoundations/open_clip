@@ -815,8 +815,10 @@ def parse_args(args):
         "--loss-dist-impl",
         default="gather",
         type=str,
-        choices=("gather", "reduce", "bidir", "shift"),
-        help='SigLIP distributed loss implementation (default: gather).'
+        choices=("gather", "bidir", "a2a", "permute", "reduce", "shift"),
+        help="SigLIP text exchange. Use gather (default) or bidir. Experimental options for evaluation at "
+             "scale include a2a and permute (PyTorch 2.16+). Deprecated aliases reduce and shift now use "
+             "gather and bidir respectively."
     )
     parser.add_argument(
         "--use-naflex",

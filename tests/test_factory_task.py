@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from util_test import create_tiny_model
-from open_clip import create_loss, create_task
+from open_clip import create_loss, create_task, loss as loss_module
 from open_clip.naflex_config import NaFlexDataConfig
 from open_clip.model_traits import CLIP_TRAITS
 from open_clip_train.loss import create_loss_from_args
@@ -199,8 +199,10 @@ def test_legacy_loss_sets_cache_labels_for_compile_strategy(torchcompile, strate
 
 
 @pytest.mark.parametrize("chunk_size", [0, 3])
-@pytest.mark.parametrize("dist_impl", [None, "gather", "reduce", "bidir", "shift"])
+@pytest.mark.parametrize("dist_impl", [None, "gather", "bidir", "a2a", "permute"])
 def test_siglip_cli_options_reach_both_trainers(chunk_size, dist_impl):
+    if dist_impl == "permute" and loss_module.dist_fcol is None:
+        pytest.skip("permute requires PyTorch 2.16+")
     model = create_tiny_model("clip")
     argv = ["--siglip"]
     if chunk_size:

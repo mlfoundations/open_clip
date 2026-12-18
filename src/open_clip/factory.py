@@ -1085,7 +1085,8 @@ def create_loss(
         z_loss_weight: Caption z-loss weight for coca or genlip.
         compute_dtype: Caption compute dtype for coca or genlip (``"float32"``, ``"model"``, or a dtype).
         ignore_index: Masked label value for genlip. CoCa always uses -100, plus pad_id when supplied.
-        dist_impl: Distributed exchange implementation for siglip.
+        dist_impl: SigLIP text exchange. Defaults to ``gather``. Also supports ``bidir`` and the
+            experimental modes ``a2a`` and ``permute`` (PyTorch 2.16+).
         chunk_size: SigLIP logits chunk size (0 disables chunking).
 
     Non-default options that do not apply to the selected loss raise ValueError. Caption logits and

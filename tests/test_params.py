@@ -9,6 +9,11 @@ def test_distributed_clip_flags_are_optional():
     assert parse_args(["--local-loss", "--gather-with-grad"]) == defaults
 
 
+@pytest.mark.parametrize("impl", ["reduce", "shift"])
+def test_legacy_siglip_cli_choices(impl):
+    assert parse_args(["--siglip", "--loss-dist-impl", impl]).loss_dist_impl == impl
+
+
 def test_opt_kwargs_parse_timm_style_key_values():
     args = parse_args([
         "--opt-kwargs",
