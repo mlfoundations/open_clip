@@ -41,22 +41,77 @@ def test_all_gather_with_grad_falls_back_to_distributed_nn(monkeypatch):
     assert torch.equal(out, torch.cat([x, x + 1], dim=0))
 
 
-@pytest.mark.parametrize("distill", [False, True], ids=["clip", "distill"])
-def test_clip_fp16_contrastive_loss_reduction(distill):
-    """Finite per-example losses can sum to more than the fp16 maximum before averaging."""
+def test_contrastive_loss_compute_dtype_default_preserves_model_dtype():
+    """Default model mode leaves native CE dtype untouched; float32 upcasts logits before CE."""
+    generator = torch.Generator().manual_seed(7)
+    features = torch.randn(2, 16, 8, generator=generator)
+    image, text = torch.nn.functional.normalize(features, dim=-1).bfloat16()
+    scale = torch.tensor(20.0)
+
+    model_loss_fn = loss_module.ClipLoss()
+    fp32_loss_fn = loss_module.ClipLoss(contrastive_loss_compute_dtype="float32")
+    assert model_loss_fn.contrastive_loss_compute_dtype is None
+    assert fp32_loss_fn.contrastive_loss_compute_dtype is torch.float32
+
+    logits_i, logits_t = model_loss_fn.get_logits(image, text, scale)
+    labels = torch.arange(image.shape[0])
+    expected_model = (
+        torch.nn.functional.cross_entropy(logits_i, labels)
+        + torch.nn.functional.cross_entropy(logits_t, labels)
+    ) / 2
+    expected_fp32 = (
+        torch.nn.functional.cross_entropy(logits_i.float(), labels)
+        + torch.nn.functional.cross_entropy(logits_t.float(), labels)
+    ) / 2
+
+    actual_model = model_loss_fn(image, text, scale)
+    actual_fp32 = fp32_loss_fn(image, text, scale)
+    assert actual_model.dtype == torch.bfloat16
+    assert actual_fp32.dtype == torch.float32
+    torch.testing.assert_close(actual_model, expected_model, rtol=0, atol=0)
+    torch.testing.assert_close(actual_fp32, expected_fp32, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["clip", "distill", "coca"])
+def test_contrastive_loss_compute_dtype_float32_prevents_fp16_overflow(kind):
+    """Explicit float32 compute mode avoids fp16 CE overflow at large batch sizes."""
     generator = torch.Generator().manual_seed(123)
     features = torch.randn(2, 1024, 16, generator=generator)
     image, text = torch.nn.functional.normalize(features, dim=-1).half()
     scale = torch.tensor(100.0)
     reference = loss_module.ClipLoss()(image.float(), text.float(), scale)
 
-    if distill:
-        loss, _ = loss_module.DistillClipLoss()(image, text, scale, image, text, scale)
+    if kind == "clip":
+        loss = loss_module.ClipLoss(contrastive_loss_compute_dtype="float32")(image, text, scale)
+    elif kind == "distill":
+        loss, _ = loss_module.DistillClipLoss(contrastive_loss_compute_dtype="float32")(
+            image, text, scale, image, text, scale
+        )
     else:
-        loss = loss_module.ClipLoss()(image, text, scale)
+        loss_fn = loss_module.CoCaLoss(
+            caption_loss_weight=1.0,
+            clip_loss_weight=1.0,
+            pad_id=None,
+            compute_dtype="model",
+            contrastive_loss_compute_dtype="float32",
+        )
+        assert loss_fn.compute_dtype is None
+        assert loss_fn.contrastive_loss_compute_dtype is torch.float32
+        loss, _ = loss_fn(
+            image,
+            text,
+            logit_scale=scale,
+            caption_loss_ce=torch.tensor(0.0),
+        )
 
+    assert loss.dtype == torch.float32
     assert torch.isfinite(loss)
-    torch.testing.assert_close(loss.float(), reference, rtol=1e-3, atol=0)
+    torch.testing.assert_close(loss, reference, rtol=1e-3, atol=0)
+
+
+def test_contrastive_loss_compute_dtype_rejects_invalid():
+    with pytest.raises(ValueError, match="contrastive loss compute dtype"):
+        loss_module.ClipLoss(contrastive_loss_compute_dtype="float16")
 
 
 def test_distill_clip_loss_with_logit_bias():

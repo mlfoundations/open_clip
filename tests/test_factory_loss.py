@@ -13,12 +13,17 @@ from open_clip_train.params import parse_args
 
 
 @pytest.mark.parametrize("loss_type,loss_class,options", [
-    ("clip", ClipLoss, dict(local_loss=True, gather_with_grad=True, cache_labels=True)),
-    ("distill_clip", DistillClipLoss, dict(local_loss=True, gather_with_grad=True, cache_labels=True)),
+    ("clip", ClipLoss, dict(
+        local_loss=True, gather_with_grad=True, cache_labels=True, contrastive_loss_compute_dtype="float32",
+    )),
+    ("distill_clip", DistillClipLoss, dict(
+        local_loss=True, gather_with_grad=True, cache_labels=True, contrastive_loss_compute_dtype="float32",
+    )),
     ("siglip", SigLipLoss, dict(dist_impl="gather", chunk_size=2, cache_labels=True)),
     ("coca", CoCaLoss, dict(
         caption_loss_weight=0.7, clip_loss_weight=1.3, pad_id=6, z_loss_weight=0.1,
-        compute_dtype="model", local_loss=True, gather_with_grad=True, cache_labels=True,
+        compute_dtype="model", contrastive_loss_compute_dtype="float32",
+        local_loss=True, gather_with_grad=True, cache_labels=True,
     )),
     ("genlip", GenLipLoss, dict(ignore_index=6, z_loss_weight=0.1, compute_dtype="model")),
 ])
@@ -95,9 +100,11 @@ def test_unknown_loss_type_rejected(loss_type):
     ("clip", dict(chunk_size=2)),
     ("siglip", dict(local_loss=True)),
     ("siglip", dict(gather_with_grad=True)),
+    ("siglip", dict(contrastive_loss_compute_dtype="float32")),
     ("genlip", dict(cache_labels=True)),
     ("genlip", dict(rank=1)),
     ("genlip", dict(world_size=2)),
+    ("genlip", dict(contrastive_loss_compute_dtype="float32")),
 ])
 def test_incompatible_loss_options_rejected(loss_type, options):
     with pytest.raises(ValueError, match=next(iter(options))):
@@ -120,7 +127,12 @@ def test_standalone_distributed_options(loss_type):
 ])
 def test_legacy_adapter_selects_and_translates_only_relevant_options(traits, siglip, expected_class):
     # CLI defaults include options for every objective; incompatible ones must stay out of the public call.
-    args = parse_args(["--model", "renamed", "--caption-z-loss-weight", "0.2", "--caption-loss-compute-dtype", "model"])
+    args = parse_args([
+        "--model", "renamed",
+        "--caption-z-loss-weight", "0.2",
+        "--caption-loss-compute-dtype", "model",
+        "--contrastive-loss-compute-dtype", "float32",
+    ])
     args.distill, args.siglip, args.rank, args.world_size = False, siglip, 1, 2
     args.loss_dist_impl = "gather"
     model = SimpleNamespace(traits=traits)
@@ -132,3 +144,5 @@ def test_legacy_adapter_selects_and_translates_only_relevant_options(traits, sig
         assert (loss.rank, loss.world_size, loss.cache_labels) == (1, 2, True)
         if expected_class is SigLipLoss:
             assert loss.dist_impl == "gather"
+        else:
+            assert loss.contrastive_loss_compute_dtype is torch.float32
