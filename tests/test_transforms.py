@@ -26,3 +26,12 @@ def test_image_transform_uint8_tensor(kwargs):
     transform = image_transform(32, mean=0.0, std=1.0, **kwargs)
     image = transform(torch.full((3, 48, 48), 255, dtype=torch.uint8))
     assert torch.equal(image, torch.ones(3, 32, 32))
+
+
+def test_image_transform_longest_rgb_padding_matches_pil():
+    transform = image_transform(
+        32, is_train=False, resize_mode="longest", fill_color=(10, 20, 30), mean=0.0, std=1.0,
+    )
+    expected = transform(Image.new("RGB", (32, 17), "white"))
+    image = transform(torch.full((3, 17, 32), 255, dtype=torch.uint8))
+    assert torch.equal(image, expected)

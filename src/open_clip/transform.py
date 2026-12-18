@@ -9,6 +9,7 @@ import torch
 import torchvision.transforms.functional as F
 from torchvision.transforms import Normalize, Compose, RandomResizedCrop, InterpolationMode, ToTensor, Resize, \
     CenterCrop, ColorJitter, Grayscale
+from torchvision.transforms.v2 import functional as F_v2
 
 from .constants import OPENAI_DATASET_MEAN, OPENAI_DATASET_STD
 from .utils import to_2tuple
@@ -22,7 +23,7 @@ class PreprocessCfg:
     std: Tuple[float, ...] = OPENAI_DATASET_STD
     interpolation: str = 'bicubic'
     resize_mode: str = 'shortest'
-    fill_color: int = 0
+    fill_color: Union[int, Tuple[int, ...]] = 0
 
     def __post_init__(self):
         assert self.mode in ('RGB',)
@@ -246,7 +247,11 @@ def center_crop_or_pad(img: torch.Tensor, output_size: List[int], fill=0) -> tor
             (crop_width - image_width + 1) // 2 if crop_width > image_width else 0,
             (crop_height - image_height + 1) // 2 if crop_height > image_height else 0,
         ]
-        img = F.pad(img, padding_ltrb, fill=fill)
+        if isinstance(img, torch.Tensor) and isinstance(fill, (tuple, list)):
+            # Only torchvision v2 supports per-channel padding on tensors.
+            img = F_v2.pad(img, padding_ltrb, fill=list(fill))
+        else:
+            img = F.pad(img, padding_ltrb, fill=fill)
         _, image_height, image_width = F.get_dimensions(img)
         if crop_width == image_width and crop_height == image_height:
             return img
@@ -380,7 +385,7 @@ def image_transform(
         std: Optional[Tuple[float, ...]] = None,
         resize_mode: Optional[str] = None,
         interpolation: Optional[str] = None,
-        fill_color: int = 0,
+        fill_color: Union[int, Tuple[int, ...]] = 0,
         aug_cfg: Optional[Union[Dict[str, Any], AugmentationCfg]] = None,
 ):
     mean = OPENAI_DATASET_MEAN if mean is None else mean
