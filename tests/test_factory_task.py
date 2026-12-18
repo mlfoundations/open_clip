@@ -157,9 +157,9 @@ def test_create_task_plumbs_rank_world_size():
     assert task.loss.world_size == 8
 
 
-def test_create_task_plumbs_local_loss_and_gather():
+def test_create_task_always_uses_local_loss_and_gather_with_grad():
     model = create_tiny_model("clip")
-    args = _make_args(local_loss=True, gather_with_grad=True)
+    args = _make_args(local_loss=False, gather_with_grad=False)
     task = create_task(args, model=model)
     assert task.loss.local_loss is True
     assert task.loss.gather_with_grad is True

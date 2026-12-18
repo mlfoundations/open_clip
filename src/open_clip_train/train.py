@@ -7,7 +7,6 @@ from functools import partial
 from typing import Any, Callable, Optional
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch.nn.parallel.distributed import DistributedDataParallel
 
@@ -33,7 +32,8 @@ from open_clip_train.scheduler import get_learning_rate
 from open_clip_train.zero_shot import zero_shot_eval
 from open_clip_train.precision import get_autocast
 from open_clip_train.utils import (
-    AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output, torch_compile_kwargs,
+    AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output,
+    reduce_losses_for_logging, torch_compile_kwargs,
 )
 
 _logger = logging.getLogger(__name__)
@@ -347,9 +347,6 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
     data_time_m = AverageMeter()
     end = time.time()
     num_samples = 0
-    # Log the global-batch loss: under --local-loss each rank's loss is a 1/world_size slice (generative LM losses
-    # are likewise per-rank), so all-reduce-mean at log time. Mean is a no-op when ranks already agree.
-    reduce_loss = args.distributed and args.world_size > 1
     ema_samples = getattr(args, "train_loss_ema_samples", 0)
     metric_every = max(1, getattr(args, "log_metric_every_n_steps", args.log_every_n_steps))
     wb = get_wandb_backend(args)  # wandb or trackio (same API), or None
@@ -397,14 +394,7 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
         is_metric_step = (i_accum % metric_every == 0) or is_console_step
 
         if is_metric_step:
-            # Reduce the loss across ranks so the logged value is the true global-batch loss. Collective -> ALL
-            # ranks call it (the rank-synced schedule keeps them in lockstep); detach()+clone() since backward
-            # already ran and all_reduce mutates in place. Mean is a no-op when ranks already agree.
-            reduced = {key: val.detach().float().clone() for key, val in losses.items()}
-            if reduce_loss:
-                for v in reduced.values():
-                    dist.all_reduce(v)
-                    v /= args.world_size
+            reduced = reduce_losses_for_logging(losses, args.world_size)
 
             if is_master(args):
                 n_ema = state.samples_seen - prev_metric_samples  # global samples since the previous EMA update

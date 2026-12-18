@@ -1,3 +1,4 @@
+import warnings
 from typing import Optional
 
 import torch
@@ -46,44 +47,42 @@ def _all_reduce_with_grad(tensor):
 def gather_features(
         image_features,
         text_features,
-        local_loss=False,
-        gather_with_grad=False,
+        local_loss=True,
+        gather_with_grad=True,
         rank=0,
         world_size=1,
 ):
+    """Gather both towers with gradients. The trailing arguments remain for compatibility."""
     assert has_distributed, 'torch.distributed did not import correctly, please use a PyTorch version with support.'
-    # We gather tensors from all gpus
-    if gather_with_grad:
-        all_image_features = _all_gather_with_grad(image_features)
-        all_text_features = _all_gather_with_grad(text_features)
-    else:
-        gathered_image_features = [torch.zeros_like(image_features) for _ in range(world_size)]
-        gathered_text_features = [torch.zeros_like(text_features) for _ in range(world_size)]
-        dist.all_gather(gathered_image_features, image_features)
-        dist.all_gather(gathered_text_features, text_features)
-        if not local_loss:
-            # ensure grads for local rank when all_* features don't have a gradient
-            gathered_image_features[rank] = image_features
-            gathered_text_features[rank] = text_features
-        all_image_features = torch.cat(gathered_image_features, dim=0)
-        all_text_features = torch.cat(gathered_text_features, dim=0)
-
-    return all_image_features, all_text_features
+    return _all_gather_with_grad(image_features), _all_gather_with_grad(text_features)
 
 
 class ClipLoss(nn.Module):
+    """Symmetric CLIP loss over local queries and global candidates.
+
+    Each rank returns its local mean. With equal per-rank batch sizes, averaging these
+    losses and averaging parameter gradients across ranks gives the global-batch result.
+    The legacy local_loss and gather_with_grad arguments are accepted but ignored.
+    """
 
     def __init__(
             self,
-            local_loss=False,
-            gather_with_grad=False,
+            local_loss=True,
+            gather_with_grad=True,
             cache_labels=False,
             rank=0,
             world_size=1,
     ):
         super().__init__()
-        self.local_loss = local_loss
-        self.gather_with_grad = gather_with_grad
+        if world_size > 1 and (not local_loss or not gather_with_grad):
+            warnings.warn(
+                "Distributed ClipLoss always uses local queries and differentiable feature gathering. "
+                "local_loss=False and gather_with_grad=False no longer select the old behavior.",
+                FutureWarning,
+                stacklevel=2,
+            )
+        self.local_loss = True
+        self.gather_with_grad = True
         self.cache_labels = cache_labels
         self.rank = rank
         self.world_size = world_size
@@ -96,7 +95,7 @@ class ClipLoss(nn.Module):
         # calculated ground-truth and cache if enabled
         if self.prev_num_logits != num_logits or device not in self.labels:
             labels = torch.arange(num_logits, device=device, dtype=torch.long)
-            if self.world_size > 1 and self.local_loss:
+            if self.world_size > 1:
                 labels = labels + num_logits * self.rank
             if self.cache_labels:
                 self.labels[device] = labels
@@ -108,26 +107,12 @@ class ClipLoss(nn.Module):
     def get_logits(self, image_features, text_features, logit_scale, logit_bias=None):
         bias = squeeze_scalar(logit_bias) if logit_bias is not None else None
         if self.world_size > 1:
-            all_image_features, all_text_features = gather_features(
-                image_features,
-                text_features,
-                local_loss=self.local_loss,
-                gather_with_grad=self.gather_with_grad,
-                rank=self.rank,
-                world_size=self.world_size,
-            )
-
-            if self.local_loss:
-                logits_per_image = scaled_matmul(image_features, all_text_features, logit_scale)
-                logits_per_text = scaled_matmul(text_features, all_image_features, logit_scale)
-            else:
-                logits_per_image = scaled_matmul(all_image_features, all_text_features, logit_scale)
-                if bias is not None:
-                    logits_per_image = logits_per_image + bias
-                return logits_per_image, logits_per_image.T
+            all_image_features, all_text_features = gather_features(image_features, text_features)
         else:
-            logits_per_image = scaled_matmul(image_features, text_features, logit_scale)
-            logits_per_text = scaled_matmul(text_features, image_features, logit_scale)
+            all_image_features, all_text_features = image_features, text_features
+
+        logits_per_image = scaled_matmul(image_features, all_text_features, logit_scale)
+        logits_per_text = scaled_matmul(text_features, all_image_features, logit_scale)
 
         if bias is not None:
             logits_per_image = logits_per_image + bias
@@ -167,8 +152,8 @@ class CoCaLoss(ClipLoss):
             caption_loss_weight,
             clip_loss_weight,
             pad_id=0,  # deprecated legacy convenience, see below; pass None with -100 masked labels
-            local_loss=False,
-            gather_with_grad=False,
+            local_loss=True,
+            gather_with_grad=True,
             cache_labels=False,
             rank=0,
             world_size=1,

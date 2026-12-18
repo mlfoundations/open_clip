@@ -1054,8 +1054,8 @@ _UNSET_PAD_ID = object()
 def create_loss(
         loss_type: str,
         *,
-        local_loss: bool = False,
-        gather_with_grad: bool = False,
+        local_loss: Optional[bool] = None,
+        gather_with_grad: Optional[bool] = None,
         cache_labels: bool = False,
         rank: int = 0,
         world_size: int = 1,
@@ -1073,8 +1073,8 @@ def create_loss(
     Args:
         loss_type: ``"clip"``, ``"distill_clip"``, ``"siglip"``, ``"coca"`` (also MaMMUT), or
             ``"genlip"`` (also GenLAP). These select loss contracts, not model architectures.
-        local_loss: Compute local contrastive logits for clip, distill_clip, or coca.
-        gather_with_grad: Gather contrastive features with gradients for those same losses.
+        local_loss: Compatibility argument. CLIP losses always use local queries.
+        gather_with_grad: Compatibility argument. CLIP losses always gather with gradients.
         cache_labels: Cache contrastive labels; disable when compiling a region containing the loss.
         rank: Distributed rank for contrastive losses.
         world_size: Distributed world size for contrastive losses.
@@ -1105,6 +1105,11 @@ def create_loss(
     if loss_type not in specs:
         raise ValueError(f"Unknown loss_type {loss_type!r}; expected one of {', '.join(specs)}.")
     loss_class, supported = specs[loss_type]
+    # False remains the neutral value for losses that never supported these options.
+    if local_loss is None:
+        local_loss = "local_loss" in supported
+    if gather_with_grad is None:
+        gather_with_grad = "gather_with_grad" in supported
     if compute_dtype == "float32":
         compute_dtype = torch.float32
     # Pair each supplied value with its neutral default; the same spec validates and forwards options.
@@ -1167,8 +1172,7 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
 
     options = {} if task_cls in (GenLipTask, GenLapTask) else dict(rank=args.rank, world_size=args.world_size)
     if task_cls in (CLIPTask, CLAPTask, DistillCLIPTask, CoCaTask):
-        options.update(local_loss=args.local_loss, gather_with_grad=args.gather_with_grad,
-                       cache_labels=_use_loss_label_cache(args))
+        options["cache_labels"] = _use_loss_label_cache(args)
     if task_cls in (CoCaTask, GenLipTask, GenLapTask):
         options.update(
             caption_z_loss_weight=getattr(args, 'caption_z_loss_weight', 0.0),

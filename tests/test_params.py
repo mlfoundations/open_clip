@@ -3,6 +3,12 @@ import pytest
 from open_clip_train.params import parse_args
 
 
+def test_distributed_clip_flags_are_optional():
+    defaults = parse_args([])
+    assert defaults.local_loss and defaults.gather_with_grad
+    assert parse_args(["--local-loss", "--gather-with-grad"]) == defaults
+
+
 def test_opt_kwargs_parse_timm_style_key_values():
     args = parse_args([
         "--opt-kwargs",

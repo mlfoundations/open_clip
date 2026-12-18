@@ -287,11 +287,15 @@ Training supports `torch.compile` via `--torchcompile`. Use `--torchcompile-stra
 This code has been battle tested up to 1024 A100s and offers a variety of solutions
 for distributed training. We include native support for SLURM clusters.
 
-As the number of devices used to train increases, so does the space complexity of
-the the logit matrix. Using a naïve all-gather scheme, space complexity will be
-`O(n^2)`. Instead, complexity may become effectively linear if the flags
-`--gather-with-grad` and `--local-loss` are used. This alteration results in one-to-one
-numerical results as the naïve method.
+Distributed CLIP training gathers image and text features with gradients. Each rank
+compares its local queries with the full batch in both directions. With equal local
+batch sizes `B` and global batch size `N`, each logit matrix has shape `B × N`.
+At fixed `B`, per-rank memory for logits grows linearly with the number of devices.
+No extra flags are needed.
+
+If you use `ClipLoss` directly, pass `rank` and `world_size` and call backward on
+each rank's local mean loss. DDP averages the parameter gradients across ranks.
+For logging, average the detached losses across ranks as the trainers do.
 
 #### Epochs
 
@@ -394,9 +398,7 @@ srun --cpu_bind=v --accel-bind=gn python -u src/open_clip_train/main.py \
     --workers=8 \
     --model ViT-B-32 \
     --name "ViT-B-32-Vanilla" \
-    --seed 0 \
-    --local-loss \
-    --gather-with-grad
+    --seed 0
 ```
 
 ### Resuming from a checkpoint:
@@ -611,7 +613,7 @@ With `--accum-freq k`, the default trainer runs the frozen teacher once per micr
 
 To simulate larger batches use `--accum-freq k`. If per gpu batch size, `--batch-size`, is `m`, then the effective batch size will be `k * m * num_gpus`.
 
-When increasing `--accum-freq` from its default of 1, samples/s will remain approximately constant (batch size will double, as will time-per-batch). It is recommended to use other features to reduce batch size such as `--grad-checkpointing --local-loss --gather-with-grad` before increasing `--accum-freq`. `--accum-freq` can be used in addition to these features.
+When increasing `--accum-freq` from its default of 1, samples/s will remain approximately constant (batch size will double, as will time-per-batch). To reduce memory use, try `--grad-checkpointing` before increasing `--accum-freq`. You can also combine the two.
 
 Instead of 1 forward pass per example, there are now 2 forward passes per-example. However, the first is done with `torch.no_grad`.
 
