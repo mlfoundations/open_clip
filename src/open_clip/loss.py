@@ -1,3 +1,4 @@
+import warnings
 from typing import Optional
 
 import torch
@@ -20,11 +21,12 @@ except ImportError:
     has_distributed = False
     dist_fcol = None
 
-# Older functional all_reduce implementations do not support autograd.
-_legacy_gather = None
+# Older PyTorch releases expose separate autograd-aware collectives.
+_legacy_gather = _legacy_all_to_all = None
 if has_distributed and dist_fcol is None:
     try:
         from torch.distributed._functional_collectives import all_gather_tensor_autograd as _legacy_gather
+        from torch.distributed._functional_collectives import all_to_all_single_autograd as _legacy_all_to_all
     except ImportError:
         pass
 
@@ -37,56 +39,55 @@ def _all_gather_with_grad(tensor):
     return torch.cat(torch.distributed.nn.all_gather(tensor), dim=0)
 
 
-def _all_reduce_with_grad(tensor):
-    if dist_fcol is not None:
-        return dist_fcol.all_reduce(tensor, "sum", group=dist.group.WORLD)
-    return torch.distributed.nn.all_reduce(tensor)
+def _all_to_all_with_grad(tensor, output_splits, input_splits):
+    exchange = dist_fcol.all_to_all_single if dist_fcol is not None else _legacy_all_to_all
+    return exchange(tensor.contiguous(), output_splits, input_splits, group=dist.group.WORLD)
 
 
 def gather_features(
         image_features,
         text_features,
-        local_loss=False,
-        gather_with_grad=False,
+        local_loss=True,
+        gather_with_grad=True,
         rank=0,
         world_size=1,
 ):
+    """Gather both towers with gradients. The trailing arguments remain for compatibility."""
     assert has_distributed, 'torch.distributed did not import correctly, please use a PyTorch version with support.'
-    # We gather tensors from all gpus
-    if gather_with_grad:
-        all_image_features = _all_gather_with_grad(image_features)
-        all_text_features = _all_gather_with_grad(text_features)
-    else:
-        gathered_image_features = [torch.zeros_like(image_features) for _ in range(world_size)]
-        gathered_text_features = [torch.zeros_like(text_features) for _ in range(world_size)]
-        dist.all_gather(gathered_image_features, image_features)
-        dist.all_gather(gathered_text_features, text_features)
-        if not local_loss:
-            # ensure grads for local rank when all_* features don't have a gradient
-            gathered_image_features[rank] = image_features
-            gathered_text_features[rank] = text_features
-        all_image_features = torch.cat(gathered_image_features, dim=0)
-        all_text_features = torch.cat(gathered_text_features, dim=0)
-
-    return all_image_features, all_text_features
+    return _all_gather_with_grad(image_features), _all_gather_with_grad(text_features)
 
 
 class ClipLoss(nn.Module):
+    """Symmetric CLIP loss over local queries and global candidates.
+
+    Each rank returns its local mean. With equal per-rank batch sizes, averaging these
+    losses and averaging parameter gradients across ranks gives the global-batch result.
+    The legacy local_loss and gather_with_grad arguments are accepted but ignored.
+    """
 
     def __init__(
             self,
-            local_loss=False,
-            gather_with_grad=False,
+            local_loss=True,
+            gather_with_grad=True,
             cache_labels=False,
             rank=0,
             world_size=1,
+            contrastive_loss_compute_dtype="model",
     ):
         super().__init__()
-        self.local_loss = local_loss
-        self.gather_with_grad = gather_with_grad
+        if world_size > 1 and (not local_loss or not gather_with_grad):
+            warnings.warn(
+                "Distributed ClipLoss always uses local queries and differentiable feature gathering. "
+                "local_loss=False and gather_with_grad=False no longer select the old behavior.",
+                FutureWarning,
+                stacklevel=2,
+            )
+        self.local_loss = True
+        self.gather_with_grad = True
         self.cache_labels = cache_labels
         self.rank = rank
         self.world_size = world_size
+        self.contrastive_loss_compute_dtype = resolve_contrastive_loss_dtype(contrastive_loss_compute_dtype)
 
         # cache state
         self.prev_num_logits = 0
@@ -96,7 +97,7 @@ class ClipLoss(nn.Module):
         # calculated ground-truth and cache if enabled
         if self.prev_num_logits != num_logits or device not in self.labels:
             labels = torch.arange(num_logits, device=device, dtype=torch.long)
-            if self.world_size > 1 and self.local_loss:
+            if self.world_size > 1:
                 labels = labels + num_logits * self.rank
             if self.cache_labels:
                 self.labels[device] = labels
@@ -108,32 +109,26 @@ class ClipLoss(nn.Module):
     def get_logits(self, image_features, text_features, logit_scale, logit_bias=None):
         bias = squeeze_scalar(logit_bias) if logit_bias is not None else None
         if self.world_size > 1:
-            all_image_features, all_text_features = gather_features(
-                image_features,
-                text_features,
-                local_loss=self.local_loss,
-                gather_with_grad=self.gather_with_grad,
-                rank=self.rank,
-                world_size=self.world_size,
-            )
-
-            if self.local_loss:
-                logits_per_image = scaled_matmul(image_features, all_text_features, logit_scale)
-                logits_per_text = scaled_matmul(text_features, all_image_features, logit_scale)
-            else:
-                logits_per_image = scaled_matmul(all_image_features, all_text_features, logit_scale)
-                if bias is not None:
-                    logits_per_image = logits_per_image + bias
-                return logits_per_image, logits_per_image.T
+            all_image_features, all_text_features = gather_features(image_features, text_features)
         else:
-            logits_per_image = scaled_matmul(image_features, text_features, logit_scale)
-            logits_per_text = scaled_matmul(text_features, image_features, logit_scale)
+            all_image_features, all_text_features = image_features, text_features
+
+        logits_per_image = scaled_matmul(image_features, all_text_features, logit_scale)
+        logits_per_text = scaled_matmul(text_features, all_image_features, logit_scale)
 
         if bias is not None:
             logits_per_image = logits_per_image + bias
             logits_per_text = logits_per_text + bias
 
         return logits_per_image, logits_per_text
+
+    def _contrastive_loss(self, logits_per_image, logits_per_text, labels):
+        # Cast one direction at a time and keep the original logits for distillation.
+        dtype = self.contrastive_loss_compute_dtype
+        return (
+            F.cross_entropy(logits_per_image.to(dtype=dtype), labels) +
+            F.cross_entropy(logits_per_text.to(dtype=dtype), labels)
+        ) / 2
 
     def forward(
             self,
@@ -153,10 +148,7 @@ class ClipLoss(nn.Module):
 
         labels = self.get_ground_truth(device, logits_per_image.shape[0])
 
-        total_loss = (
-            F.cross_entropy(logits_per_image, labels) +
-            F.cross_entropy(logits_per_text, labels)
-        ) / 2
+        total_loss = self._contrastive_loss(logits_per_image, logits_per_text, labels)
 
         return {"contrastive_loss": total_loss} if output_dict else total_loss
 
@@ -167,13 +159,14 @@ class CoCaLoss(ClipLoss):
             caption_loss_weight,
             clip_loss_weight,
             pad_id=0,  # deprecated legacy convenience, see below; pass None with -100 masked labels
-            local_loss=False,
-            gather_with_grad=False,
+            local_loss=True,
+            gather_with_grad=True,
             cache_labels=False,
             rank=0,
             world_size=1,
             z_loss_weight=0.0,
             compute_dtype=torch.float32,
+            contrastive_loss_compute_dtype="model",
     ):
         super().__init__(
             local_loss=local_loss,
@@ -181,6 +174,7 @@ class CoCaLoss(ClipLoss):
             cache_labels=cache_labels,
             rank=rank,
             world_size=world_size,
+            contrastive_loss_compute_dtype=contrastive_loss_compute_dtype,
         )
 
         self.clip_loss_weight = clip_loss_weight
@@ -295,10 +289,7 @@ class DistillClipLoss(ClipLoss):
 
         labels = self.get_ground_truth(image_features.device, logits_per_image.shape[0])
 
-        contrastive_loss = (
-            F.cross_entropy(logits_per_image, labels) +
-            F.cross_entropy(logits_per_text, labels)
-        ) / 2
+        contrastive_loss = self._contrastive_loss(logits_per_image, logits_per_text, labels)
 
         distill_loss = (
             self.dist_loss(dist_logits_per_image, logits_per_image) +
@@ -402,6 +393,10 @@ def neighbour_exchange_bidir_with_grad(left_rank, right_rank, tensor_to_left, te
 class SigLipLoss(nn.Module):
     """ Sigmoid Loss for Language Image Pre-Training (SigLIP) - https://arxiv.org/abs/2303.15343
 
+    Distributed training defaults to 'gather'. 'bidir' exchanges text features with
+    both neighbours. 'a2a' and 'permute' (PyTorch 2.16+) are experimental ring
+    implementations for evaluation at scale.
+
     @article{zhai2023sigmoid,
       title={Sigmoid loss for language image pre-training},
       author={Zhai, Xiaohua and Mustafa, Basil and Kolesnikov, Alexander and Beyer, Lucas},
@@ -421,9 +416,23 @@ class SigLipLoss(nn.Module):
         self.cache_labels = cache_labels
         self.rank = rank
         self.world_size = world_size
-        self.dist_impl = dist_impl or 'gather'
-        self.chunk_size = chunk_size  # 0 = no chunking (original behavior)
-        assert self.dist_impl in ('bidir', 'shift', 'reduce', 'gather')
+        dist_impl = dist_impl or 'gather'
+        aliases = {'reduce': 'gather', 'shift': 'bidir'}
+        if dist_impl in aliases:
+            warnings.warn(
+                f"SigLIP dist_impl='{dist_impl}' is deprecated and now uses '{aliases[dist_impl]}'.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            dist_impl = aliases[dist_impl]
+        if dist_impl not in ('gather', 'bidir', 'a2a', 'permute'):
+            raise ValueError(f"Unknown SigLIP dist_impl '{dist_impl}'.")
+        if dist_impl == 'a2a' and dist_fcol is None and _legacy_all_to_all is None:
+            raise RuntimeError("SigLIP 'a2a' requires an autograd-aware all_to_all_single.")
+        if dist_impl == 'permute' and dist_fcol is None:
+            raise RuntimeError("SigLIP 'permute' requires PyTorch 2.16 or newer.")
+        self.dist_impl = dist_impl
+        self.chunk_size = chunk_size
 
         # cache state FIXME cache not currently used, worthwhile?
         self.prev_num_logits = 0
@@ -506,107 +515,105 @@ class SigLipLoss(nn.Module):
             logits.diagonal(offset=start).neg_()
         return F.softplus(logits).sum()
 
-    def forward(self, image_features, text_features, logit_scale, logit_bias, output_dict=False):
+    def _gather_loss(self, image_features, text_features, logit_scale, logit_bias):
+        # Start the gather before scoring the local block so communication can overlap computation.
+        all_text = _all_gather_with_grad(text_features)
         loss = self._loss(image_features, text_features, logit_scale, logit_bias)
+        for i, features in enumerate(all_text.chunk(self.world_size)):
+            if i != self.rank:
+                loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
+        return loss
 
-        if self.world_size > 1:
-            if self.dist_impl == 'bidir':
-                right_rank = (self.rank + 1) % self.world_size
-                left_rank = (self.rank - 1 + self.world_size) % self.world_size
-                text_features_to_right = text_features_to_left = text_features
-                num_bidir, remainder = divmod(self.world_size - 1, 2)
-                for i in range(num_bidir):
-                    text_features_recv = neighbour_exchange_bidir_with_grad(
-                        left_rank,
-                        right_rank,
-                        text_features_to_left,
-                        text_features_to_right,
-                    )
-                    for f in text_features_recv:
-                        loss += self._loss(
-                            image_features,
-                            f,
-                            logit_scale,
-                            logit_bias,
-                            negative_only=True,
-                        )
-                    text_features_to_left, text_features_to_right = text_features_recv
+    def _exchange_bidir(self, left, right, to_left, to_right):
+        if self.dist_impl == 'bidir':
+            return neighbour_exchange_bidir_with_grad(left, right, to_left, to_right)
 
-                if remainder:
-                    text_features_recv = neighbour_exchange_with_grad(
-                        left_rank,
-                        right_rank,
-                        text_features_to_right
-                    )
-                    loss += self._loss(
-                        image_features,
-                        text_features_recv,
-                        logit_scale,
-                        logit_bias,
-                        negative_only=True,
-                    )
-            elif self.dist_impl == "shift":
-                right_rank = (self.rank + 1) % self.world_size
-                left_rank = (self.rank - 1 + self.world_size) % self.world_size
-                text_features_to_right = text_features
-                for i in range(self.world_size - 1):
-                    text_features_from_left = neighbour_exchange_with_grad(
-                        left_rank,
-                        right_rank,
-                        text_features_to_right,
-                    )
-                    loss += self._loss(
-                        image_features,
-                        text_features_from_left,
-                        logit_scale,
-                        logit_bias,
-                        negative_only=True,
-                    )
-                    text_features_to_right = text_features_from_left
-            elif self.dist_impl == "reduce":
-                for i in range(self.world_size):
-                    text_from_other = _all_reduce_with_grad(text_features * (self.rank == i))
-                    loss += float(i != self.rank) * self._loss(
-                        image_features,
-                        text_from_other,
-                        logit_scale,
-                        logit_bias,
-                        negative_only=True,
-                    )
-            elif self.dist_impl == "gather":
-                all_text = _all_gather_with_grad(text_features).chunk(self.world_size, dim=0)
-                for i in range(self.world_size):
-                    loss += float(i != self.rank) * self._loss(
-                        image_features,
-                        all_text[i],
-                        logit_scale,
-                        logit_bias,
-                        negative_only=True,
-                    )
-            else:
-                assert False
+        # All-to-all packs sends by destination and receives by source, in rank order.
+        # The block from the right continues left, and vice versa.
+        splits = [0] * self.world_size
+        splits[left] = splits[right] = to_left.shape[0]
+        send = torch.cat((to_left, to_right) if left < right else (to_right, to_left))
+        first, second = _all_to_all_with_grad(send, splits, splits).chunk(2)
+        return (second, first) if left < right else (first, second)
+
+    def _exchange_right(self, left, right, features):
+        if self.dist_impl == 'bidir':
+            return neighbour_exchange_with_grad(left, right, features)
+
+        # Even world sizes have one remaining block from the opposite rank.
+        sends, recvs = [0] * self.world_size, [0] * self.world_size
+        sends[right] = recvs[left] = features.shape[0]
+        return _all_to_all_with_grad(features, recvs, sends)
+
+    def _bidir_loss(self, image_features, text_features, logit_scale, logit_bias):
+        loss = self._loss(image_features, text_features, logit_scale, logit_bias)
+        left, right = (self.rank - 1) % self.world_size, (self.rank + 1) % self.world_size
+        to_left = to_right = text_features
+        pairs, remainder = divmod(self.world_size - 1, 2)
+        for _ in range(pairs):
+            to_left, to_right = self._exchange_bidir(left, right, to_left, to_right)
+            for features in (to_left, to_right):
+                loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
+        if remainder:
+            features = self._exchange_right(left, right, to_right)
+            loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
+        return loss
+
+    def _permute_loss(self, image_features, text_features, logit_scale, logit_bias):
+        # Start the next clockwise transfer before scoring the current block.
+        # permute_tensor uses numel() for dim-0 splits, so send a flat buffer.
+        destinations = list(range(1, self.world_size)) + [0]
+        incoming = dist_fcol.permute_tensor(text_features.flatten(), destinations, group=dist.group.WORLD)
+        loss = self._loss(image_features, text_features, logit_scale, logit_bias)
+        for hop in range(1, self.world_size):
+            current = incoming
+            if hop < self.world_size - 1:
+                incoming = dist_fcol.permute_tensor(current, destinations, group=dist.group.WORLD)
+            features = current.view_as(text_features)
+            loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
+        return loss
+
+    def forward(self, image_features, text_features, logit_scale, logit_bias, output_dict=False):
+        args = (image_features, text_features, logit_scale, logit_bias)
+        if self.world_size == 1:
+            loss = self._loss(*args)
+        elif self.dist_impl == 'gather':
+            loss = self._gather_loss(*args)
+        elif self.dist_impl == 'permute':
+            loss = self._permute_loss(*args)
+        else:  # bidir and a2a share the same ring schedule
+            loss = self._bidir_loss(*args)
 
         return {"contrastive_loss": loss} if output_dict else loss
 
 
-_CAPTION_LOSS_DTYPES = {
+_LOSS_COMPUTE_DTYPES = {
     "float32": torch.float32,
     "fp32": torch.float32,
     "model": None,
 }
 
 
-def resolve_caption_loss_dtype(dtype) -> Optional[torch.dtype]:
-    """Resolve the caption-loss mode: fp32 upcast, or None for model/ambient behavior."""
+def _resolve_loss_compute_dtype(dtype, *, name: str) -> Optional[torch.dtype]:
     if dtype is torch.float32:
         return dtype
     if dtype is None:
         return None
     try:
-        return _CAPTION_LOSS_DTYPES[str(dtype).lower()]
+        return _LOSS_COMPUTE_DTYPES[str(dtype).lower()]
     except KeyError as exc:
-        choices = ", ".join(sorted(_CAPTION_LOSS_DTYPES))
-        raise ValueError(f"caption loss compute dtype must be one of {{{choices}}}, got {dtype!r}") from exc
+        choices = ", ".join(sorted(_LOSS_COMPUTE_DTYPES))
+        raise ValueError(f"{name} compute dtype must be one of {{{choices}}}, got {dtype!r}") from exc
+
+
+def resolve_caption_loss_dtype(dtype) -> Optional[torch.dtype]:
+    """Resolve the caption-loss mode: fp32 upcast, or None for model/ambient behavior."""
+    return _resolve_loss_compute_dtype(dtype, name="caption loss")
+
+
+def resolve_contrastive_loss_dtype(dtype) -> Optional[torch.dtype]:
+    """Resolve the contrastive-loss mode: fp32 upcast, or None for model/ambient behavior."""
+    return _resolve_loss_compute_dtype(dtype, name="contrastive loss")
 
 
 def _caption_ce_z_from_valid_logits(logits, target, z_loss: bool, compute_dtype: Optional[torch.dtype]):

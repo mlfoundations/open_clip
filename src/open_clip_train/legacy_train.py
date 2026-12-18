@@ -21,6 +21,7 @@ from open_clip_train.zero_shot import zero_shot_eval
 from open_clip_train.precision import get_autocast
 from open_clip_train.utils import (
     AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output,
+    reduce_losses_for_logging,
 )
 
 
@@ -56,6 +57,8 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
     if args.accum_freq > 1:
         accum_images, accum_texts, accum_features = [], [], {}
 
+    console_every = args.log_every_n_steps
+    metric_every = getattr(args, "log_metric_every_n_steps", console_every)
     losses_m = {}
     batch_time_m = AverageMeter()
     data_time_m = AverageMeter()
@@ -169,56 +172,62 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
         batch_time_m.update(time.time() - end)
         end = time.time()
         batch_count = i_accum + 1
-        if is_master(args) and (i_accum % args.log_every_n_steps == 0 or batch_count == num_batches_per_epoch):
-            batch_size = len(images)
-            num_samples = batch_count * batch_size * args.accum_freq * args.world_size
-            samples_per_epoch = dataloader.num_samples
-            percent_complete = 100.0 * batch_count / num_batches_per_epoch
+        last_batch = batch_count == num_batches_per_epoch
+        is_console_step = console_every > 0 and (i_accum % console_every == 0 or last_batch)
+        is_metric_step = metric_every > 0 and (i_accum % metric_every == 0 or last_batch)
 
-            # NOTE loss is coarsely sampled, just master node and per log update
-            for key, val in losses.items():
+        if is_console_step or is_metric_step:
+            reduced = reduce_losses_for_logging(losses, args.world_size)
+            if not is_master(args):
+                continue
+            batch_size = len(images)
+            for key, val in reduced.items():
                 if key not in losses_m:
                     losses_m[key] = AverageMeter()
                 losses_m[key].update(val.item(), batch_size)
 
             logit_scale_scalar = logit_scale.item()
-            loss_log = " ".join(
-                [
-                    f"{loss_name.capitalize()}: {loss_m.val:#.5g} ({loss_m.avg:#.5g})"
-                    for loss_name, loss_m in losses_m.items()
-                ]
-            )
             samples_per_second = args.accum_freq * args.batch_size * args.world_size / batch_time_m.val
             samples_per_second_per_gpu = args.accum_freq * args.batch_size / batch_time_m.val
-            logging.info(
-                f"Train Epoch: {epoch} [{num_samples:>{sample_digits}}/{samples_per_epoch} ({percent_complete:.0f}%)] "
-                f"Data (t): {data_time_m.avg:.3f} "
-                f"Batch (t): {batch_time_m.avg:.3f}, {samples_per_second:#g}/s, {samples_per_second_per_gpu:#g}/s/gpu "
-                f"LR: {optimizer.param_groups[0]['lr']:5f} "
-                f"Logit Scale: {logit_scale_scalar:.3f} " + loss_log
-            )
+            if is_console_step:
+                num_samples = batch_count * batch_size * args.accum_freq * args.world_size
+                samples_per_epoch = dataloader.num_samples
+                percent_complete = 100.0 * batch_count / num_batches_per_epoch
+                loss_log = " ".join(
+                    [
+                        f"{loss_name.capitalize()}: {loss_m.val:#.5g} ({loss_m.avg:#.5g})"
+                        for loss_name, loss_m in losses_m.items()
+                    ]
+                )
+                logging.info(
+                    f"Train Epoch: {epoch} [{num_samples:>{sample_digits}}/{samples_per_epoch} ({percent_complete:.0f}%)] "
+                    f"Data (t): {data_time_m.avg:.3f} "
+                    f"Batch (t): {batch_time_m.avg:.3f}, {samples_per_second:#g}/s, {samples_per_second_per_gpu:#g}/s/gpu "
+                    f"LR: {optimizer.param_groups[0]['lr']:5f} "
+                    f"Logit Scale: {logit_scale_scalar:.3f} " + loss_log
+                )
 
-            # Save train loss / etc. Using non avg meter values as loggers have their own smoothing
-            log_data = {
-                "data_time": data_time_m.val,
-                "batch_time": batch_time_m.val,
-                "samples_per_second": samples_per_second,
-                "samples_per_second_per_gpu": samples_per_second_per_gpu,
-                "logit_scale": logit_scale_scalar,
-                "lr": optimizer.param_groups[0]["lr"]
-            }
-            log_data.update({name:val.val for name,val in losses_m.items()})
+            if is_metric_step and (tb_writer is not None or args.wandb):
+                log_data = {
+                    "data_time": data_time_m.val,
+                    "batch_time": batch_time_m.val,
+                    "samples_per_second": samples_per_second,
+                    "samples_per_second_per_gpu": samples_per_second_per_gpu,
+                    "logit_scale": logit_scale_scalar,
+                    "lr": optimizer.param_groups[0]["lr"]
+                }
+                log_data.update({name: val.val for name, val in losses_m.items()})
 
-            log_data = {"train/" + name: val for name, val in log_data.items()}
+                log_data = {"train/" + name: val for name, val in log_data.items()}
 
-            if tb_writer is not None:
-                for name, val in log_data.items():
-                    tb_writer.add_scalar(name, val, step)
+                if tb_writer is not None:
+                    for name, val in log_data.items():
+                        tb_writer.add_scalar(name, val, step)
 
-            if args.wandb:
-                assert wandb is not None, 'Please install wandb.'
-                log_data['step'] = step  # for backwards compatibility
-                wandb.log(log_data, step=step)
+                if args.wandb:
+                    assert wandb is not None, 'Please install wandb.'
+                    log_data['step'] = step  # for backwards compatibility
+                    wandb.log(log_data, step=step)
 
             # resetting batch / data time meters per log window
             batch_time_m.reset()

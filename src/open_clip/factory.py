@@ -1054,8 +1054,8 @@ _UNSET_PAD_ID = object()
 def create_loss(
         loss_type: str,
         *,
-        local_loss: bool = False,
-        gather_with_grad: bool = False,
+        local_loss: Optional[bool] = None,
+        gather_with_grad: Optional[bool] = None,
         cache_labels: bool = False,
         rank: int = 0,
         world_size: int = 1,
@@ -1064,6 +1064,7 @@ def create_loss(
         pad_id=_UNSET_PAD_ID,
         z_loss_weight: float = 0.0,
         compute_dtype: Union[str, torch.dtype] = torch.float32,
+        contrastive_loss_compute_dtype: Optional[Union[str, torch.dtype]] = "model",
         ignore_index: int = -100,
         dist_impl: Optional[str] = None,
         chunk_size: int = 0,
@@ -1073,8 +1074,8 @@ def create_loss(
     Args:
         loss_type: ``"clip"``, ``"distill_clip"``, ``"siglip"``, ``"coca"`` (also MaMMUT), or
             ``"genlip"`` (also GenLAP). These select loss contracts, not model architectures.
-        local_loss: Compute local contrastive logits for clip, distill_clip, or coca.
-        gather_with_grad: Gather contrastive features with gradients for those same losses.
+        local_loss: Compatibility argument. CLIP losses always use local queries.
+        gather_with_grad: Compatibility argument. CLIP losses always gather with gradients.
         cache_labels: Cache contrastive labels; disable when compiling a region containing the loss.
         rank: Distributed rank for contrastive losses.
         world_size: Distributed world size for contrastive losses.
@@ -1084,8 +1085,11 @@ def create_loss(
             already masked to -100. The loss never infers a tokenizer's padding convention.
         z_loss_weight: Caption z-loss weight for coca or genlip.
         compute_dtype: Caption compute dtype for coca or genlip (``"float32"``, ``"model"``, or a dtype).
+        contrastive_loss_compute_dtype: Contrastive CE compute dtype for clip, distill_clip, or coca
+            (``"model"``, ``"float32"``, or a dtype).
         ignore_index: Masked label value for genlip. CoCa always uses -100, plus pad_id when supplied.
-        dist_impl: Distributed exchange implementation for siglip.
+        dist_impl: SigLIP text exchange. Defaults to ``gather``. Also supports ``bidir`` and the
+            experimental modes ``a2a`` and ``permute`` (PyTorch 2.16+).
         chunk_size: SigLIP logits chunk size (0 disables chunking).
 
     Non-default options that do not apply to the selected loss raise ValueError. Caption logits and
@@ -1093,7 +1097,7 @@ def create_loss(
     ``open_clip_train.loss.create_loss_from_args`` to translate its model and CLI settings.
     """
     distributed = ("cache_labels", "rank", "world_size")
-    contrastive = distributed + ("local_loss", "gather_with_grad")
+    contrastive = distributed + ("local_loss", "gather_with_grad", "contrastive_loss_compute_dtype")
     caption = ("z_loss_weight", "compute_dtype")
     specs = {
         "clip": (ClipLoss, contrastive),
@@ -1105,8 +1109,15 @@ def create_loss(
     if loss_type not in specs:
         raise ValueError(f"Unknown loss_type {loss_type!r}; expected one of {', '.join(specs)}.")
     loss_class, supported = specs[loss_type]
+    # False remains the neutral value for losses that never supported these options.
+    if local_loss is None:
+        local_loss = "local_loss" in supported
+    if gather_with_grad is None:
+        gather_with_grad = "gather_with_grad" in supported
     if compute_dtype == "float32":
         compute_dtype = torch.float32
+    if contrastive_loss_compute_dtype == "model":
+        contrastive_loss_compute_dtype = None
     # Pair each supplied value with its neutral default; the same spec validates and forwards options.
     options = dict(
         local_loss=(local_loss, False),
@@ -1119,6 +1130,7 @@ def create_loss(
         pad_id=(pad_id, _UNSET_PAD_ID),
         z_loss_weight=(z_loss_weight, 0.0),
         compute_dtype=(compute_dtype, torch.float32),
+        contrastive_loss_compute_dtype=(contrastive_loss_compute_dtype, None),
         ignore_index=(ignore_index, -100),
         dist_impl=(dist_impl, None),
         chunk_size=(chunk_size, 0),
@@ -1167,8 +1179,10 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
 
     options = {} if task_cls in (GenLipTask, GenLapTask) else dict(rank=args.rank, world_size=args.world_size)
     if task_cls in (CLIPTask, CLAPTask, DistillCLIPTask, CoCaTask):
-        options.update(local_loss=args.local_loss, gather_with_grad=args.gather_with_grad,
-                       cache_labels=_use_loss_label_cache(args))
+        options.update(
+            cache_labels=_use_loss_label_cache(args),
+            contrastive_loss_compute_dtype=getattr(args, 'contrastive_loss_compute_dtype', 'model'),
+        )
     if task_cls in (CoCaTask, GenLipTask, GenLapTask):
         options.update(
             caption_z_loss_weight=getattr(args, 'caption_z_loss_weight', 0.0),

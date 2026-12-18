@@ -1,4 +1,5 @@
 """Public trainer helper behavior across current and legacy import paths."""
+import logging
 import pickle
 import random
 from types import SimpleNamespace
@@ -8,10 +9,11 @@ import pytest
 import torch
 
 from open_clip.model_traits import CLIP_TRAITS, get_model_traits
-from open_clip.task import unwrap_model
+from open_clip.task import CLIPTask, unwrap_model
 from open_clip_train import file_utils, legacy_main, legacy_train, main, train
 from open_clip_train.audio_data import AudioCaptionTokenizer
-from util_test import VariableTokenizer
+from open_clip_train.params import parse_args
+from util_test import VariableTokenizer, create_tiny_model
 
 
 def test_tuple_output_helpers_remain_callable():
@@ -45,6 +47,47 @@ def test_seed_and_meter_helpers_agree_across_trainers():
         assert (meter.val, meter.avg, meter.count) == (6, 3, 4)
         meter.reset()
         assert (meter.val, meter.avg, meter.count) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("trainer", [train, legacy_train])
+@pytest.mark.parametrize("console,metrics,console_count,metric_steps", [
+    (0, 0, 0, []),
+    (0, 3, 0, [0, 3, 5]),
+    (2, 0, 4, []),
+    (2, 3, 4, [0, 3, 5]),
+])
+def test_train_logging_intervals(trainer, console, metrics, console_count, metric_steps, caplog):
+    args = parse_args([
+        "--device", "cpu", "--precision", "fp32", "--batch-size", "2", "--skip-scheduler",
+        "--log-every-n-steps", str(console), "--log-metric-every-n-steps", str(metrics),
+    ])
+    args.rank, args.world_size, args.distill, args.wandb = 0, 1, False, False
+    model = create_tiny_model()
+    task = CLIPTask(model, verbose=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.)
+
+    class Loader(list):
+        num_batches = 6
+        num_samples = 12
+
+    loader = Loader([task.create_dummy_batch(batch_size=2)] * Loader.num_batches)
+    data = {"train": SimpleNamespace(dataloader=loader, set_epoch=lambda epoch: None)}
+    logged_steps = []
+
+    def add_scalar(key, value, step):
+        if key == "train/loss":
+            logged_steps.append(step)
+
+    writer = SimpleNamespace(add_scalar=add_scalar)
+    with caplog.at_level(logging.INFO):
+        if trainer is train:
+            state = train.TrainState(task=task, optimizer=optimizer)
+            train.train_one_epoch(state, data, args, tb_writer=writer)
+        else:
+            legacy_train.train_one_epoch(model, data, task.loss, 0, optimizer, None, None, None, args, tb_writer=writer)
+
+    assert sum(line.startswith("Train Epoch:") for line in caplog.messages) == console_count
+    assert logged_steps == metric_steps
 
 
 def test_checkpoint_selection_preserves_legacy_sharded_exclusion(tmp_path):

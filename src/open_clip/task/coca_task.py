@@ -30,8 +30,9 @@ class CoCaTask(ImageTextTask):
             caption_z_loss_weight: float = 0.0,
             caption_loss_compute_dtype="float32",
             caption_loss_chunk_size: int = 4096,
-            local_loss: bool = False,
-            gather_with_grad: bool = False,
+            contrastive_loss_compute_dtype="model",
+            local_loss: bool = True,
+            gather_with_grad: bool = True,
             cache_labels: bool = True,
             rank: int = 0,
             world_size: int = 1,
@@ -67,6 +68,7 @@ class CoCaTask(ImageTextTask):
                 world_size=world_size,
                 z_loss_weight=self.caption_z_loss_weight,
                 compute_dtype=self.caption_loss_compute_dtype,
+                contrastive_loss_compute_dtype=contrastive_loss_compute_dtype,
             )
         # else: eval-only construction, no self.loss attribute
 

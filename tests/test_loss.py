@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from open_clip import loss as loss_module
@@ -26,16 +27,17 @@ def test_all_gather_with_grad_uses_functional_collective(monkeypatch):
     assert calls[0][1] == 0
 
 
-def test_all_reduce_with_grad_uses_functional_collective(monkeypatch):
-    def fake_reduce(tensor, op, group):
-        assert op == "sum"
-        assert group is torch.distributed.group.WORLD
-        return 2 * tensor
+@pytest.mark.parametrize("old,new", [("reduce", "gather"), ("shift", "bidir")])
+def test_siglip_deprecated_exchange(old, new):
+    with pytest.warns(FutureWarning, match=f"deprecated.*{new}"):
+        loss = loss_module.SigLipLoss(dist_impl=old)
+    assert loss.dist_impl == new
 
-    monkeypatch.setattr(loss_module, "dist_fcol", SimpleNamespace(all_reduce=fake_reduce))
-    x = torch.randn(2, 3, requires_grad=True)
-    loss_module._all_reduce_with_grad(x).sum().backward()
-    torch.testing.assert_close(x.grad, torch.full_like(x, 2))
+
+def test_siglip_permute_requires_public_collectives(monkeypatch):
+    monkeypatch.setattr(loss_module, "dist_fcol", None)
+    with pytest.raises(RuntimeError, match="2.16"):
+        loss_module.SigLipLoss(dist_impl="permute")
 
 
 def test_all_gather_with_grad_falls_back_to_distributed_nn(monkeypatch):
@@ -53,6 +55,92 @@ def test_all_gather_with_grad_falls_back_to_distributed_nn(monkeypatch):
     out = loss_module._all_gather_with_grad(x)
 
     assert torch.equal(out, torch.cat([x, x + 1], dim=0))
+
+
+def test_contrastive_loss_compute_dtype_default_preserves_model_dtype():
+    """Default model mode leaves native CE dtype untouched; float32 upcasts logits before CE."""
+    generator = torch.Generator().manual_seed(7)
+    features = torch.randn(2, 16, 8, generator=generator)
+    image, text = torch.nn.functional.normalize(features, dim=-1).bfloat16()
+    scale = torch.tensor(20.0)
+
+    model_loss_fn = loss_module.ClipLoss()
+    fp32_loss_fn = loss_module.ClipLoss(contrastive_loss_compute_dtype="float32")
+    assert model_loss_fn.contrastive_loss_compute_dtype is None
+    assert fp32_loss_fn.contrastive_loss_compute_dtype is torch.float32
+
+    logits_i, logits_t = model_loss_fn.get_logits(image, text, scale)
+    labels = torch.arange(image.shape[0])
+    expected_model = (
+        torch.nn.functional.cross_entropy(logits_i, labels)
+        + torch.nn.functional.cross_entropy(logits_t, labels)
+    ) / 2
+    expected_fp32 = (
+        torch.nn.functional.cross_entropy(logits_i.float(), labels)
+        + torch.nn.functional.cross_entropy(logits_t.float(), labels)
+    ) / 2
+
+    actual_model = model_loss_fn(image, text, scale)
+    actual_fp32 = fp32_loss_fn(image, text, scale)
+    assert actual_model.dtype == torch.bfloat16
+    assert actual_fp32.dtype == torch.float32
+    torch.testing.assert_close(actual_model, expected_model, rtol=0, atol=0)
+    torch.testing.assert_close(actual_fp32, expected_fp32, rtol=0, atol=0)
+
+
+def test_contrastive_loss_compute_dtype_leaves_distillation_unchanged():
+    generator = torch.Generator().manual_seed(7)
+    image, text, teacher_image, teacher_text = torch.randn(4, 16, 8, generator=generator).bfloat16()
+    scale = torch.tensor(1.0)
+    inputs = (image, text, scale, teacher_image, teacher_text, scale)
+    _, expected = loss_module.DistillClipLoss()(*inputs)
+    contrastive, distill = loss_module.DistillClipLoss(contrastive_loss_compute_dtype="float32")(*inputs)
+
+    assert contrastive.dtype == torch.float32
+    assert distill.dtype == torch.bfloat16
+    torch.testing.assert_close(distill, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["clip", "distill", "coca"])
+def test_contrastive_loss_compute_dtype_float32_prevents_fp16_overflow(kind):
+    """Explicit float32 compute mode avoids fp16 CE overflow at large batch sizes."""
+    generator = torch.Generator().manual_seed(123)
+    features = torch.randn(2, 1024, 16, generator=generator)
+    image, text = torch.nn.functional.normalize(features, dim=-1).half()
+    scale = torch.tensor(100.0)
+    reference = loss_module.ClipLoss()(image.float(), text.float(), scale)
+
+    if kind == "clip":
+        loss = loss_module.ClipLoss(contrastive_loss_compute_dtype="float32")(image, text, scale)
+    elif kind == "distill":
+        loss, _ = loss_module.DistillClipLoss(contrastive_loss_compute_dtype="float32")(
+            image, text, scale, image, text, scale
+        )
+    else:
+        loss_fn = loss_module.CoCaLoss(
+            caption_loss_weight=1.0,
+            clip_loss_weight=1.0,
+            pad_id=None,
+            compute_dtype="model",
+            contrastive_loss_compute_dtype="float32",
+        )
+        assert loss_fn.compute_dtype is None
+        assert loss_fn.contrastive_loss_compute_dtype is torch.float32
+        loss, _ = loss_fn(
+            image,
+            text,
+            logit_scale=scale,
+            caption_loss_ce=torch.tensor(0.0),
+        )
+
+    assert loss.dtype == torch.float32
+    assert torch.isfinite(loss)
+    torch.testing.assert_close(loss, reference, rtol=1e-3, atol=0)
+
+
+def test_contrastive_loss_compute_dtype_rejects_invalid():
+    with pytest.raises(ValueError, match="contrastive loss compute dtype"):
+        loss_module.ClipLoss(contrastive_loss_compute_dtype="float16")
 
 
 def test_distill_clip_loss_with_logit_bias():
@@ -74,25 +162,34 @@ def test_distill_clip_loss_with_logit_bias():
     assert not torch.isnan(losses["distill_loss"])
 
 
-def test_clip_loss_global_distributed_logit_bias_applied_to_both_directions(monkeypatch):
-    """Global distributed ClipLoss (world_size > 1, local_loss=False) must include logit_bias in both
-    logits_per_image and logits_per_text."""
-    monkeypatch.setattr(
-        loss_module,
-        "gather_features",
-        lambda img, txt, **kwargs: (torch.cat([img, img * 0.5], dim=0), torch.cat([txt, txt * 0.5], dim=0)),
-    )
-    loss_fn = loss_module.ClipLoss(local_loss=False, world_size=2, rank=0)
-    img = torch.randn(3, 8)
-    txt = torch.randn(3, 8)
-    scale = torch.tensor(5.0)
-    base_i, base_t = loss_fn.get_logits(img, txt, scale, logit_bias=None)
+def test_clip_loss_distributed_matches_full_batch(monkeypatch):
+    # Keep both ranks in one graph so gradients from remote queries can be checked.
+    image, text = [torch.randn(6, 8, dtype=torch.float64, requires_grad=True) for _ in range(2)]
+    scale = torch.tensor(2., dtype=torch.float64, requires_grad=True)
+    inputs = image, text, scale
+    reference = loss_module.ClipLoss()(*inputs)
+    gathered = iter([image, text] * 2)
+    monkeypatch.setattr(loss_module, "_all_gather_with_grad", lambda x: next(gathered))
+    losses = [
+        loss_module.ClipLoss(rank=rank, world_size=2)(img, txt, scale)
+        for rank, (img, txt) in enumerate(zip(image.chunk(2), text.chunk(2)))
+    ]
+    actual = torch.stack(losses).mean()
+    torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs), torch.autograd.grad(reference, inputs))
 
+
+def test_clip_loss_legacy_flags_keep_local_logits_and_bias(monkeypatch):
+    image, text = torch.randn(2, 6, 8)
+    monkeypatch.setattr(loss_module, "gather_features", lambda *args: (image, text))
+    with pytest.warns(FutureWarning, match="local queries"):
+        loss_fn = loss_module.ClipLoss(False, False, cache_labels=True, rank=1, world_size=2)
+    assert loss_fn.local_loss and loss_fn.gather_with_grad
+    torch.testing.assert_close(loss_fn.get_ground_truth(image.device, 3), torch.arange(3, 6))
     for bias in (torch.tensor(2.0), torch.tensor([2.0])):
-        logits_i, logits_t = loss_fn.get_logits(img, txt, scale, logit_bias=bias)
-        torch.testing.assert_close(logits_i.T, logits_t, atol=0, rtol=0)
-        torch.testing.assert_close(logits_i - base_i, torch.full_like(base_i, 2.0), atol=1e-5, rtol=0)
-        torch.testing.assert_close(logits_t - base_t, torch.full_like(base_t, 2.0), atol=1e-5, rtol=0)
+        i, t = loss_fn.get_logits(image[3:], text[3:], torch.tensor(2.), logit_bias=bias)
+        torch.testing.assert_close(i, 2 * image[3:] @ text.T + bias)
+        torch.testing.assert_close(t, 2 * text[3:] @ image.T + bias)
 
 
 def test_clip_and_siglip_loss_feature_side_scaling():

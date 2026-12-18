@@ -1,3 +1,9 @@
+## Unreleased
+
+* **Distributed CLIP loss.** Each rank now computes both directions using local queries and differentiably gathered features. Existing commands with `--local-loss` or `--gather-with-grad` still work. Both flags are ignored. Distributed `ClipLoss` warns if you pass `False` for either option. Its `get_logits()` returns local rows against the global batch, and `forward()` returns the local mean. Both trainers average losses across ranks for logging.
+* **Resuming distributed training.** With the previous defaults, DDP divided contrastive encoder gradients by an extra factor of `world_size` while the logit scale gradient was already correct. Resumed runs can therefore follow a different trajectory. This scaling change does not affect runs that already used both flags, single-process training or SigLIP.
+* **Distributed SigLIP loss.** The default `gather` skips the redundant local negative block. The deprecated `reduce` and `shift` options now select `gather` and `bidir`, respectively. This avoids incorrect compiled gradients observed with `reduce` on three and four ranks. Two experimental modes are available for evaluation at scale, `a2a` and `permute`. The latter requires PyTorch 2.16 or newer.
+
 ## 4.3.0
 
 * **CLAP and audio preprocessing.** Replaced HTSAT's `torchlibrosa` dependency with a native PyTorch frontend that loads existing checkpoints. Fused CLAP now uses the whole clip for its global view. NaFlex audio limits spectrogram computation to the patch-token budget, and CLAP training honors `--siglip`.

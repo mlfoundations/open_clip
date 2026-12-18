@@ -52,6 +52,16 @@ def pop_accum_scalars(model_out, is_last_step):
     return scalars if is_last_step else {key: value.detach() for key, value in scalars.items()}
 
 
+def reduce_losses_for_logging(losses, world_size):
+    """Average rank-local means on every logging step without mutating the loss tensors."""
+    reduced = {key: val.detach().float().clone() for key, val in losses.items()}
+    if world_size > 1:
+        for value in reduced.values():
+            torch.distributed.all_reduce(value)
+            value /= world_size
+    return reduced
+
+
 def backward(total_loss, scaler):
     if scaler is not None:
         scaler.scale(total_loss).backward()

@@ -488,18 +488,9 @@ def parse_args(args):
         action='store_true',
         help="Enable gradient checkpointing.",
     )
-    parser.add_argument(
-        "--local-loss",
-        default=False,
-        action="store_true",
-        help="calculate loss w/ local features @ global (instead of realizing full global @ global matrix)"
-    )
-    parser.add_argument(
-        "--gather-with-grad",
-        default=False,
-        action="store_true",
-        help="enable full distributed gradient for feature gather"
-    )
+    # Compatibility with existing launch commands and parsed namespaces.
+    parser.add_argument("--local-loss", default=True, action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--gather-with-grad", default=True, action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         '--force-context-length', type=int, default=None,
         help='Override default context length'
@@ -581,7 +572,8 @@ def parse_args(args):
              "--torchcompile-strategy blocks (recompute already stays eager there).",
     )
     parser.add_argument(
-        "--accum-freq", type=int, default=1, help="Update the model every --acum-freq steps."
+        "--accum-freq", type=int, default=1,
+        help="Update the model every N batches. Values <= 1 disable gradient accumulation.",
     )
     parser.add_argument(
         "--device", default="cuda", type=str, help="Accelerator to use."
@@ -698,15 +690,16 @@ def parse_args(args):
         "--log-every-n-steps",
         type=int,
         default=100,
-        help="Log every n steps to the console (the human-readable line).",
+        help="Log training progress to the console every N optimizer steps. Values <= 0 disable step logs.",
     )
     parser.add_argument(
         "--log-metric-every-n-steps",
         type=int,
         default=10,
-        help="Log scalars to tensorboard/wandb every n steps (denser than the console for smooth curves). "
-             "Set 1 to log every step. The loss is all-reduced across ranks here so the logged value is the "
-             "true global-batch loss (under --local-loss each rank only sees a 1/world_size slice).",
+        help="Log training metrics to TensorBoard, W&B or Trackio every N optimizer steps. "
+             "Set 1 to log every step. Values <= 0 disable step metrics. "
+             "Logged losses are averaged across ranks. Disable both intervals to skip training loss "
+             "reductions and epoch loss summaries.",
     )
     parser.add_argument(
         "--train-loss-ema-samples",
@@ -761,6 +754,14 @@ def parse_args(args):
         help="Caption CE/logsumexp compute mode. float32 explicitly upcasts their logits (the default, "
              "matching existing numerics); model preserves the logits dtype and ambient autocast policy. "
              "Returned loss/component scalars remain float32."
+    )
+    parser.add_argument(
+        "--contrastive-loss-compute-dtype",
+        choices=("float32", "model"),
+        default="model",
+        help="Contrastive CE compute mode for CLIP/CoCa/distillation losses. model preserves the logits "
+             "dtype and ambient autocast policy (the default); float32 explicitly upcasts contrastive "
+             "logits to float32 before cross-entropy."
     )
     parser.add_argument(
         "--caption-loss-chunk-size",
@@ -824,8 +825,10 @@ def parse_args(args):
         "--loss-dist-impl",
         default="gather",
         type=str,
-        choices=("gather", "reduce", "bidir", "shift"),
-        help='SigLIP distributed loss implementation (default: gather).'
+        choices=("gather", "bidir", "a2a", "permute", "reduce", "shift"),
+        help="SigLIP text exchange. Use gather (default) or bidir. Experimental options for evaluation at "
+             "scale include a2a and permute (PyTorch 2.16+). Deprecated aliases reduce and shift now use "
+             "gather and bidir respectively."
     )
     parser.add_argument(
         "--use-naflex",
@@ -969,6 +972,9 @@ def parse_args(args):
     )
 
     args = parser.parse_args(args)
+    args.accum_freq = max(1, args.accum_freq)
+    args.log_every_n_steps = max(0, args.log_every_n_steps)
+    args.log_metric_every_n_steps = max(0, args.log_metric_every_n_steps)
 
     # Guard here (not just in NaFlexBatchScheduler) so the collate-only variable-text paths that bypass the
     # scheduler (standard CLAP / synthetic / plain CLIP) also reject non-positive values.

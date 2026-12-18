@@ -11,7 +11,8 @@ OpenCLIP 4.x moves training onto a new stack, organized around `TrainingTask` wr
 - `--horovod` removed (Horovod support deleted; DDP/FSDP2 only)
 - `--torchscript` and `--trace` removed (`torch.jit` is being deprecated upstream)
 - Default `--precision` changed from `amp` → `amp_bf16` (silent behavior change; pass `--precision amp` explicitly to keep fp16 AMP)
-- SigLIP's `--loss-dist-impl` now defaults to `gather`, as does standalone `SigLipLoss`. Pass `--loss-dist-impl bidir` to keep bidirectional ring exchange; `reduce` and `shift` remain available. Gather stores all ranks' text features on each rank.
+- Distributed CLIP always uses local queries and differentiable feature gathering. The old flags `--local-loss` and `--gather-with-grad` still parse. Each rank now returns a local mean and the trainers average those means for logging.
+- SigLIP's `--loss-dist-impl` now defaults to `gather`, as does standalone `SigLipLoss`. Pass `--loss-dist-impl bidir` to keep bidirectional ring exchange. The deprecated options `reduce` and `shift` now select `gather` and `bidir`, respectively. See [distributed SigLIP loss](../README.md#distributed-siglip-loss) for the experimental modes.
 - `--naflex-max-tokens-per-batch` now defaults to unset. The local token budget is inferred as `--batch-size * max(--naflex-seq-lens)`; GenLIP/GenLAP also include their caption-token cap in the per-row cost. Pass an explicit token budget to preserve older runs that relied on the previous `16384` default.
 
 ## Breaking changes: Python API
