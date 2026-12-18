@@ -71,3 +71,19 @@ def test_transformer_checkpoint_outputs_and_gradients(kind, impl, intermediates)
         return output, inputs.grad, {name: p.grad for name, p in m.named_parameters()}
 
     torch.testing.assert_close(run(checkpointed), run(model))
+
+
+def test_attention_3d_mask_cross_attention():
+    from open_clip.transformer import Attention
+
+    torch.manual_seed(0)
+    attn = Attention(dim=32, num_heads=4)
+    q = torch.randn(2, 4, 32)
+    kv = torch.randn(2, 6, 32)
+    mask3d = torch.zeros(2 * 4, 4, 6)
+    mask3d[:, :, -1] = float("-inf")
+
+    out_3d = attn(q, k_x=kv, v_x=kv, attn_mask=mask3d)
+    out_4d = attn(q, k_x=kv, v_x=kv, attn_mask=mask3d.reshape(2, 4, 4, 6))
+    assert out_3d.shape == (2, 4, 32)
+    torch.testing.assert_close(out_3d, out_4d)
