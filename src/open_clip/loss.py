@@ -8,12 +8,11 @@ from torch.utils.checkpoint import checkpoint
 from .utils import scaled_matmul, squeeze_scalar
 
 try:
-    import torch.distributed.nn
     from torch import distributed as dist
-
     try:
-        from torch.distributed import _functional_collectives as dist_fcol
-    except ImportError:
+        from torch.distributed import functional_collectives as dist_fcol
+    except ImportError:  # PyTorch < 2.16
+        import torch.distributed.nn
         dist_fcol = None
 
     has_distributed = True
@@ -21,11 +20,27 @@ except ImportError:
     has_distributed = False
     dist_fcol = None
 
+# Older functional all_reduce implementations do not support autograd.
+_legacy_gather = None
+if has_distributed and dist_fcol is None:
+    try:
+        from torch.distributed._functional_collectives import all_gather_tensor_autograd as _legacy_gather
+    except ImportError:
+        pass
+
 
 def _all_gather_with_grad(tensor):
-    if dist_fcol is not None and hasattr(dist_fcol, "all_gather_tensor_autograd"):
-        return dist_fcol.all_gather_tensor_autograd(tensor.contiguous(), gather_dim=0, group=dist.group.WORLD)
+    if dist_fcol is not None:
+        return dist_fcol.all_gather_single(tensor.contiguous(), gather_dim=0, group=dist.group.WORLD)
+    if _legacy_gather is not None:
+        return _legacy_gather(tensor.contiguous(), gather_dim=0, group=dist.group.WORLD)
     return torch.cat(torch.distributed.nn.all_gather(tensor), dim=0)
+
+
+def _all_reduce_with_grad(tensor):
+    if dist_fcol is not None:
+        return dist_fcol.all_reduce(tensor, "sum", group=dist.group.WORLD)
+    return torch.distributed.nn.all_reduce(tensor)
 
 
 def gather_features(
@@ -550,10 +565,7 @@ class SigLipLoss(nn.Module):
                     text_features_to_right = text_features_from_left
             elif self.dist_impl == "reduce":
                 for i in range(self.world_size):
-                    text_from_other = torch.distributed.nn.all_reduce(
-                        text_features * (self.rank == i),
-                        torch.distributed.ReduceOp.SUM,
-                    )
+                    text_from_other = _all_reduce_with_grad(text_features * (self.rank == i))
                     loss += float(i != self.rank) * self._loss(
                         image_features,
                         text_from_other,
