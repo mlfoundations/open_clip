@@ -21,6 +21,7 @@ class DistillCLIPTask(ImageTextTask):
             cache_labels: bool = True,
             rank: int = 0,
             world_size: int = 1,
+            contrastive_loss_compute_dtype="model",
             device: Optional[torch.device] = None,
             dtype: Optional[torch.dtype] = None,
             verbose: bool = True,
@@ -41,6 +42,7 @@ class DistillCLIPTask(ImageTextTask):
                 cache_labels=cache_labels,
                 rank=rank,
                 world_size=world_size,
+                contrastive_loss_compute_dtype=contrastive_loss_compute_dtype,
             )
         # else: eval-only construction, no self.loss attribute
 

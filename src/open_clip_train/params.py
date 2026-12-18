@@ -763,6 +763,14 @@ def parse_args(args):
              "Returned loss/component scalars remain float32."
     )
     parser.add_argument(
+        "--contrastive-loss-compute-dtype",
+        choices=("float32", "model"),
+        default="model",
+        help="Contrastive CE compute mode for CLIP/CoCa/distillation losses. model preserves the logits "
+             "dtype and ambient autocast policy (the default); float32 explicitly upcasts contrastive "
+             "logits to float32 before cross-entropy."
+    )
+    parser.add_argument(
         "--caption-loss-chunk-size",
         type=int,
         default=4096,

@@ -44,6 +44,12 @@ def test_caption_loss_options_parse():
     assert args.caption_loss_chunk_size == 512
 
 
+def test_contrastive_loss_compute_dtype_parse():
+    assert parse_args([]).contrastive_loss_compute_dtype == "model"
+    assert parse_args(["--contrastive-loss-compute-dtype", "float32"]).contrastive_loss_compute_dtype == "float32"
+    assert parse_args(["--contrastive-loss-compute-dtype", "model"]).contrastive_loss_compute_dtype == "model"
+
+
 @pytest.mark.parametrize("option", [
     ["--caption-z-loss-weight=-1e-4"],
     ["--caption-loss-chunk-size", "0"],

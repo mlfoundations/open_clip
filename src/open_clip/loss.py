@@ -80,6 +80,7 @@ class ClipLoss(nn.Module):
             cache_labels=False,
             rank=0,
             world_size=1,
+            contrastive_loss_compute_dtype="model",
     ):
         super().__init__()
         self.local_loss = local_loss
@@ -87,6 +88,7 @@ class ClipLoss(nn.Module):
         self.cache_labels = cache_labels
         self.rank = rank
         self.world_size = world_size
+        self.contrastive_loss_compute_dtype = resolve_contrastive_loss_dtype(contrastive_loss_compute_dtype)
 
         # cache state
         self.prev_num_logits = 0
@@ -135,6 +137,11 @@ class ClipLoss(nn.Module):
 
         return logits_per_image, logits_per_text
 
+    def _cross_entropy(self, logits, labels):
+        if self.contrastive_loss_compute_dtype is not None:
+            logits = logits.to(self.contrastive_loss_compute_dtype)
+        return F.cross_entropy(logits, labels)
+
     def forward(
             self,
             image_features,
@@ -154,8 +161,8 @@ class ClipLoss(nn.Module):
         labels = self.get_ground_truth(device, logits_per_image.shape[0])
 
         total_loss = (
-            F.cross_entropy(logits_per_image, labels) +
-            F.cross_entropy(logits_per_text, labels)
+            self._cross_entropy(logits_per_image, labels) +
+            self._cross_entropy(logits_per_text, labels)
         ) / 2
 
         return {"contrastive_loss": total_loss} if output_dict else total_loss
@@ -174,6 +181,7 @@ class CoCaLoss(ClipLoss):
             world_size=1,
             z_loss_weight=0.0,
             compute_dtype=torch.float32,
+            contrastive_loss_compute_dtype="model",
     ):
         super().__init__(
             local_loss=local_loss,
@@ -181,6 +189,7 @@ class CoCaLoss(ClipLoss):
             cache_labels=cache_labels,
             rank=rank,
             world_size=world_size,
+            contrastive_loss_compute_dtype=contrastive_loss_compute_dtype,
         )
 
         self.clip_loss_weight = clip_loss_weight
@@ -296,8 +305,8 @@ class DistillClipLoss(ClipLoss):
         labels = self.get_ground_truth(image_features.device, logits_per_image.shape[0])
 
         contrastive_loss = (
-            F.cross_entropy(logits_per_image, labels) +
-            F.cross_entropy(logits_per_text, labels)
+            self._cross_entropy(logits_per_image, labels) +
+            self._cross_entropy(logits_per_text, labels)
         ) / 2
 
         distill_loss = (
@@ -589,24 +598,33 @@ class SigLipLoss(nn.Module):
         return {"contrastive_loss": loss} if output_dict else loss
 
 
-_CAPTION_LOSS_DTYPES = {
+_LOSS_COMPUTE_DTYPES = {
     "float32": torch.float32,
     "fp32": torch.float32,
     "model": None,
 }
 
 
-def resolve_caption_loss_dtype(dtype) -> Optional[torch.dtype]:
-    """Resolve the caption-loss mode: fp32 upcast, or None for model/ambient behavior."""
+def _resolve_loss_compute_dtype(dtype, *, name: str) -> Optional[torch.dtype]:
     if dtype is torch.float32:
         return dtype
     if dtype is None:
         return None
     try:
-        return _CAPTION_LOSS_DTYPES[str(dtype).lower()]
+        return _LOSS_COMPUTE_DTYPES[str(dtype).lower()]
     except KeyError as exc:
-        choices = ", ".join(sorted(_CAPTION_LOSS_DTYPES))
-        raise ValueError(f"caption loss compute dtype must be one of {{{choices}}}, got {dtype!r}") from exc
+        choices = ", ".join(sorted(_LOSS_COMPUTE_DTYPES))
+        raise ValueError(f"{name} compute dtype must be one of {{{choices}}}, got {dtype!r}") from exc
+
+
+def resolve_caption_loss_dtype(dtype) -> Optional[torch.dtype]:
+    """Resolve the caption-loss mode: fp32 upcast, or None for model/ambient behavior."""
+    return _resolve_loss_compute_dtype(dtype, name="caption loss")
+
+
+def resolve_contrastive_loss_dtype(dtype) -> Optional[torch.dtype]:
+    """Resolve the contrastive-loss mode: fp32 upcast, or None for model/ambient behavior."""
+    return _resolve_loss_compute_dtype(dtype, name="contrastive loss")
 
 
 def _caption_ce_z_from_valid_logits(logits, target, z_loss: bool, compute_dtype: Optional[torch.dtype]):

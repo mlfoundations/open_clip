@@ -147,6 +147,31 @@ def test_create_task_plumbs_caption_loss_options():
     assert task.caption_loss_chunk_size == 512
     assert task.loss.z_loss_weight == 1e-4
     assert task.loss.compute_dtype is None
+    assert task.loss.contrastive_loss_compute_dtype is None
+
+
+def test_create_task_plumbs_contrastive_loss_compute_dtype():
+    clip_model = create_tiny_model("clip")
+    clip_task = create_task(_make_args(contrastive_loss_compute_dtype='float32'), model=clip_model)
+    assert clip_task.loss.contrastive_loss_compute_dtype is torch.float32
+
+    distill_task = create_task(
+        _make_args(distill=True, contrastive_loss_compute_dtype='float32'),
+        model=clip_model,
+        dist_model=create_tiny_model("clip"),
+    )
+    assert distill_task.loss.contrastive_loss_compute_dtype is torch.float32
+
+    coca_task = create_task(
+        _make_args(
+            model='coca_ViT-B-32',
+            caption_loss_compute_dtype='model',
+            contrastive_loss_compute_dtype='float32',
+        ),
+        model=create_tiny_model("coca"),
+    )
+    assert coca_task.loss.compute_dtype is None
+    assert coca_task.loss.contrastive_loss_compute_dtype is torch.float32
 
 
 def test_create_task_plumbs_rank_world_size():

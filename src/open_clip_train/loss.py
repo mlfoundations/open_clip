@@ -26,7 +26,11 @@ def create_loss_from_args(args, model):
     if loss_type != "genlip":
         kwargs.update(rank=args.rank, world_size=args.world_size, cache_labels=_use_loss_label_cache(args))
     if loss_type in ("clip", "distill_clip", "coca"):
-        kwargs.update(local_loss=args.local_loss, gather_with_grad=args.gather_with_grad)
+        kwargs.update(
+            local_loss=args.local_loss,
+            gather_with_grad=args.gather_with_grad,
+            contrastive_loss_compute_dtype=getattr(args, 'contrastive_loss_compute_dtype', 'model'),
+        )
     if loss_type in ("coca", "genlip"):
         kwargs.update(
             z_loss_weight=getattr(args, 'caption_z_loss_weight', 0.0),
