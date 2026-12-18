@@ -990,3 +990,32 @@ def test_infusion_packed_gather_passes_known_prefix_count(monkeypatch):
     with torch.no_grad():
         model(**batch, compute_loss=True)
     assert len(seen) == 1 and seen[0][0] is not None and seen[0][0] == seen[0][1]
+
+
+def test_packed_caption_loss_zero_valid_prefix_row():
+    from open_clip.naflex_genlip_model import (
+        NaFlexGenLipTextCfg,
+        NaFlexGenLipTrunkCfg,
+        NaFlexGenLipVisionCfg,
+    )
+
+    torch.manual_seed(0)
+    genlip = NaFlexGenLip(
+        embed_dim=32,
+        vision_cfg=NaFlexGenLipVisionCfg(image_size=8, patch_size=4),
+        text_cfg=NaFlexGenLipTextCfg(vocab_size=64, context_length=8, pad_id=0),
+        genlip_cfg=NaFlexGenLipTrunkCfg(
+            width=32, depth=1, num_heads=4, intermediate_size=64,
+            text_embed_dim=32, mrope_section=(2, 1, 1), pack_prefix=True,
+        ),
+    ).eval()
+    image = {
+        "patches": torch.randn(2, 4, 3 * 4 * 4),
+        "patch_coord": torch.zeros(2, 4, 2, dtype=torch.long),
+        "patch_valid": torch.tensor([[True, True, False, False], [False, False, False, False]]),
+    }
+    text = torch.tensor([[1, 2, 3, 0], [4, 5, 6, 7]])
+    text_valid = torch.tensor([[True, True, True, False], [True, True, True, True]])
+
+    out = genlip(image, text, text_valid=text_valid, compute_loss=True)
+    assert torch.isfinite(out["caption_loss_ce"])
