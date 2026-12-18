@@ -509,6 +509,15 @@ class SigLipLoss(nn.Module):
             logits.diagonal(offset=start).neg_()
         return F.softplus(logits).sum()
 
+    def _gather_loss(self, image_features, text_features, logit_scale, logit_bias):
+        # Start the gather before scoring the local block so communication can overlap computation.
+        all_text = _all_gather_with_grad(text_features)
+        loss = self._loss(image_features, text_features, logit_scale, logit_bias)
+        for i, features in enumerate(all_text.chunk(self.world_size)):
+            if i != self.rank:
+                loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
+        return loss
+
     def _exchange_bidir(self, left, right, to_left, to_right):
         if self.dist_impl == 'bidir':
             return neighbour_exchange_bidir_with_grad(left, right, to_left, to_right)
@@ -530,6 +539,20 @@ class SigLipLoss(nn.Module):
         sends[right] = recvs[left] = features.shape[0]
         return _all_to_all_with_grad(features, recvs, sends)
 
+    def _bidir_loss(self, image_features, text_features, logit_scale, logit_bias):
+        loss = self._loss(image_features, text_features, logit_scale, logit_bias)
+        left, right = (self.rank - 1) % self.world_size, (self.rank + 1) % self.world_size
+        to_left = to_right = text_features
+        pairs, remainder = divmod(self.world_size - 1, 2)
+        for _ in range(pairs):
+            to_left, to_right = self._exchange_bidir(left, right, to_left, to_right)
+            for features in (to_left, to_right):
+                loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
+        if remainder:
+            features = self._exchange_right(left, right, to_right)
+            loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
+        return loss
+
     def _permute_loss(self, image_features, text_features, logit_scale, logit_bias):
         # Start the next clockwise transfer before scoring the current block.
         # permute_tensor uses numel() for dim-0 splits, so send a flat buffer.
@@ -545,27 +568,15 @@ class SigLipLoss(nn.Module):
         return loss
 
     def forward(self, image_features, text_features, logit_scale, logit_bias, output_dict=False):
-        if self.world_size > 1 and self.dist_impl == 'permute':
-            loss = self._permute_loss(image_features, text_features, logit_scale, logit_bias)
-        else:
-            loss = self._loss(image_features, text_features, logit_scale, logit_bias)
-
-        if self.world_size > 1 and self.dist_impl == 'gather':
-            all_text = _all_gather_with_grad(text_features).chunk(self.world_size)
-            for i, features in enumerate(all_text):
-                if i != self.rank:
-                    loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
-        elif self.world_size > 1 and self.dist_impl in ('bidir', 'a2a'):
-            left, right = (self.rank - 1) % self.world_size, (self.rank + 1) % self.world_size
-            to_left = to_right = text_features
-            pairs, remainder = divmod(self.world_size - 1, 2)
-            for _ in range(pairs):
-                to_left, to_right = self._exchange_bidir(left, right, to_left, to_right)
-                for features in (to_left, to_right):
-                    loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
-            if remainder:
-                features = self._exchange_right(left, right, to_right)
-                loss += self._loss(image_features, features, logit_scale, logit_bias, negative_only=True)
+        args = (image_features, text_features, logit_scale, logit_bias)
+        if self.world_size == 1:
+            loss = self._loss(*args)
+        elif self.dist_impl == 'gather':
+            loss = self._gather_loss(*args)
+        elif self.dist_impl == 'permute':
+            loss = self._permute_loss(*args)
+        else:  # bidir and a2a share the same ring schedule
+            loss = self._bidir_loss(*args)
 
         return {"contrastive_loss": loss} if output_dict else loss
 

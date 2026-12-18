@@ -52,6 +52,10 @@ def test_siglip_scores_each_block_once(monkeypatch, impl):
         calls.append((rank, negative_only))
         return torch.tensor(0.)
 
+    def gather(x):
+        assert not calls, "Start the gather before scoring the local block"
+        return torch.cat(blocks)
+
     def permute(x, destinations, group):
         assert destinations == [1, 2, 3, 0]
         assert x.shape == (6,)
@@ -66,7 +70,7 @@ def test_siglip_scores_each_block_once(monkeypatch, impl):
         torch.testing.assert_close(x, blocks[3])
         return blocks[2]
 
-    monkeypatch.setattr(loss_module, "_all_gather_with_grad", lambda x: torch.cat(blocks))
+    monkeypatch.setattr(loss_module, "_all_gather_with_grad", gather)
     monkeypatch.setattr(loss_module, "dist_fcol", SimpleNamespace(permute_tensor=permute, all_to_all_single=all_to_all))
     loss = loss_module.SigLipLoss(rank=0, world_size=4, dist_impl=impl)
     monkeypatch.setattr(loss, "_loss", score)
