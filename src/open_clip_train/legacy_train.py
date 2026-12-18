@@ -21,6 +21,7 @@ from open_clip_train.zero_shot import zero_shot_eval
 from open_clip_train.precision import get_autocast
 from open_clip_train.utils import (
     AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output,
+    reduce_losses_for_logging,
 )
 
 
@@ -169,14 +170,16 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
         batch_time_m.update(time.time() - end)
         end = time.time()
         batch_count = i_accum + 1
-        if is_master(args) and (i_accum % args.log_every_n_steps == 0 or batch_count == num_batches_per_epoch):
+        if i_accum % args.log_every_n_steps == 0 or batch_count == num_batches_per_epoch:
+            reduced = reduce_losses_for_logging(losses, args.world_size)
+            if not is_master(args):
+                continue
             batch_size = len(images)
             num_samples = batch_count * batch_size * args.accum_freq * args.world_size
             samples_per_epoch = dataloader.num_samples
             percent_complete = 100.0 * batch_count / num_batches_per_epoch
 
-            # NOTE loss is coarsely sampled, just master node and per log update
-            for key, val in losses.items():
+            for key, val in reduced.items():
                 if key not in losses_m:
                     losses_m[key] = AverageMeter()
                 losses_m[key].update(val.item(), batch_size)

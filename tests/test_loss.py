@@ -27,16 +27,55 @@ def test_all_gather_with_grad_uses_functional_collective(monkeypatch):
     assert calls[0][1] == 0
 
 
-def test_all_reduce_with_grad_uses_functional_collective(monkeypatch):
-    def fake_reduce(tensor, op, group):
-        assert op == "sum"
-        assert group is torch.distributed.group.WORLD
-        return 2 * tensor
+@pytest.mark.parametrize("old,new", [("reduce", "gather"), ("shift", "bidir")])
+def test_siglip_deprecated_exchange(old, new):
+    with pytest.warns(FutureWarning, match=f"deprecated.*{new}"):
+        loss = loss_module.SigLipLoss(dist_impl=old)
+    assert loss.dist_impl == new
 
-    monkeypatch.setattr(loss_module, "dist_fcol", SimpleNamespace(all_reduce=fake_reduce))
-    x = torch.randn(2, 3, requires_grad=True)
-    loss_module._all_reduce_with_grad(x).sum().backward()
-    torch.testing.assert_close(x.grad, torch.full_like(x, 2))
+
+def test_siglip_permute_requires_public_collectives(monkeypatch):
+    monkeypatch.setattr(loss_module, "dist_fcol", None)
+    with pytest.raises(RuntimeError, match="2.16"):
+        loss_module.SigLipLoss(dist_impl="permute")
+
+
+@pytest.mark.parametrize("impl", ["gather", "permute", "a2a"])
+def test_siglip_scores_each_block_once(monkeypatch, impl):
+    # Simulate rank 0 of 4. Each text block is filled with its source rank.
+    blocks = [torch.full((2, 3), float(rank)) for rank in range(4)]
+    calls = []
+
+    def score(image, text, scale, bias, negative_only=False):
+        rank = int(text[0, 0])
+        torch.testing.assert_close(text, blocks[rank])
+        calls.append((rank, negative_only))
+        return torch.tensor(0.)
+
+    def gather(x):
+        assert not calls, "Start the gather before scoring the local block"
+        return torch.cat(blocks)
+
+    def permute(x, destinations, group):
+        assert destinations == [1, 2, 3, 0]
+        assert x.shape == (6,)
+        return (x - 1) % 4
+
+    def all_to_all(x, output_splits, input_splits, group):
+        if len(x) == 4:
+            assert input_splits == output_splits == [0, 2, 0, 2]
+            return torch.cat((blocks[1], blocks[3]))
+        # Forward the block from the left to the right for the final hop.
+        assert input_splits == [0, 2, 0, 0] and output_splits == [0, 0, 0, 2]
+        torch.testing.assert_close(x, blocks[3])
+        return blocks[2]
+
+    monkeypatch.setattr(loss_module, "_all_gather_with_grad", gather)
+    monkeypatch.setattr(loss_module, "dist_fcol", SimpleNamespace(permute_tensor=permute, all_to_all_single=all_to_all))
+    loss = loss_module.SigLipLoss(rank=0, world_size=4, dist_impl=impl)
+    monkeypatch.setattr(loss, "_loss", score)
+    loss(blocks[0], blocks[0], torch.tensor(1.), None)
+    assert sorted(calls) == [(0, False), (1, True), (2, True), (3, True)]
 
 
 def test_all_gather_with_grad_falls_back_to_distributed_nn(monkeypatch):
@@ -148,25 +187,34 @@ def test_distill_clip_loss_with_logit_bias():
     assert not torch.isnan(losses["distill_loss"])
 
 
-def test_clip_loss_global_distributed_logit_bias_applied_to_both_directions(monkeypatch):
-    """Global distributed ClipLoss (world_size > 1, local_loss=False) must include logit_bias in both
-    logits_per_image and logits_per_text."""
-    monkeypatch.setattr(
-        loss_module,
-        "gather_features",
-        lambda img, txt, **kwargs: (torch.cat([img, img * 0.5], dim=0), torch.cat([txt, txt * 0.5], dim=0)),
-    )
-    loss_fn = loss_module.ClipLoss(local_loss=False, world_size=2, rank=0)
-    img = torch.randn(3, 8)
-    txt = torch.randn(3, 8)
-    scale = torch.tensor(5.0)
-    base_i, base_t = loss_fn.get_logits(img, txt, scale, logit_bias=None)
+def test_clip_loss_distributed_matches_full_batch(monkeypatch):
+    # Keep both ranks in one graph so gradients from remote queries can be checked.
+    image, text = [torch.randn(6, 8, dtype=torch.float64, requires_grad=True) for _ in range(2)]
+    scale = torch.tensor(2., dtype=torch.float64, requires_grad=True)
+    inputs = image, text, scale
+    reference = loss_module.ClipLoss()(*inputs)
+    gathered = iter([image, text] * 2)
+    monkeypatch.setattr(loss_module, "_all_gather_with_grad", lambda x: next(gathered))
+    losses = [
+        loss_module.ClipLoss(rank=rank, world_size=2)(img, txt, scale)
+        for rank, (img, txt) in enumerate(zip(image.chunk(2), text.chunk(2)))
+    ]
+    actual = torch.stack(losses).mean()
+    torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs), torch.autograd.grad(reference, inputs))
 
+
+def test_clip_loss_legacy_flags_keep_local_logits_and_bias(monkeypatch):
+    image, text = torch.randn(2, 6, 8)
+    monkeypatch.setattr(loss_module, "gather_features", lambda *args: (image, text))
+    with pytest.warns(FutureWarning, match="local queries"):
+        loss_fn = loss_module.ClipLoss(False, False, cache_labels=True, rank=1, world_size=2)
+    assert loss_fn.local_loss and loss_fn.gather_with_grad
+    torch.testing.assert_close(loss_fn.get_ground_truth(image.device, 3), torch.arange(3, 6))
     for bias in (torch.tensor(2.0), torch.tensor([2.0])):
-        logits_i, logits_t = loss_fn.get_logits(img, txt, scale, logit_bias=bias)
-        torch.testing.assert_close(logits_i.T, logits_t, atol=0, rtol=0)
-        torch.testing.assert_close(logits_i - base_i, torch.full_like(base_i, 2.0), atol=1e-5, rtol=0)
-        torch.testing.assert_close(logits_t - base_t, torch.full_like(base_t, 2.0), atol=1e-5, rtol=0)
+        i, t = loss_fn.get_logits(image[3:], text[3:], torch.tensor(2.), logit_bias=bias)
+        torch.testing.assert_close(i, 2 * image[3:] @ text.T + bias)
+        torch.testing.assert_close(t, 2 * text[3:] @ image.T + bias)
 
 
 def test_clip_and_siglip_loss_feature_side_scaling():

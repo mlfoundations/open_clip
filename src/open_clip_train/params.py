@@ -488,18 +488,9 @@ def parse_args(args):
         action='store_true',
         help="Enable gradient checkpointing.",
     )
-    parser.add_argument(
-        "--local-loss",
-        default=False,
-        action="store_true",
-        help="calculate loss w/ local features @ global (instead of realizing full global @ global matrix)"
-    )
-    parser.add_argument(
-        "--gather-with-grad",
-        default=False,
-        action="store_true",
-        help="enable full distributed gradient for feature gather"
-    )
+    # Compatibility with existing launch commands and parsed namespaces.
+    parser.add_argument("--local-loss", default=True, action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--gather-with-grad", default=True, action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         '--force-context-length', type=int, default=None,
         help='Override default context length'
@@ -706,7 +697,7 @@ def parse_args(args):
         default=10,
         help="Log scalars to tensorboard/wandb every n steps (denser than the console for smooth curves). "
              "Set 1 to log every step. The loss is all-reduced across ranks here so the logged value is the "
-             "true global-batch loss (under --local-loss each rank only sees a 1/world_size slice).",
+             "global mean of the per-rank losses.",
     )
     parser.add_argument(
         "--train-loss-ema-samples",
@@ -832,8 +823,10 @@ def parse_args(args):
         "--loss-dist-impl",
         default="gather",
         type=str,
-        choices=("gather", "reduce", "bidir", "shift"),
-        help='SigLIP distributed loss implementation (default: gather).'
+        choices=("gather", "bidir", "a2a", "permute", "reduce", "shift"),
+        help="SigLIP text exchange. Use gather (default) or bidir. Experimental options for evaluation at "
+             "scale include a2a and permute (PyTorch 2.16+). Deprecated aliases reduce and shift now use "
+             "gather and bidir respectively."
     )
     parser.add_argument(
         "--use-naflex",
