@@ -220,8 +220,8 @@ class Attention(nn.Module):
         v = v.reshape(N, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
         if attn_mask is not None and attn_mask.ndim == 3:
-            # reshape (N*num_heads, L, L) -> (N, num_heads, L, L)
-            attn_mask = attn_mask.reshape(N, self.num_heads, L, L)
+            # reshape (N*num_heads, L, S) -> (N, num_heads, L, S)
+            attn_mask = attn_mask.reshape(N, self.num_heads, L, k.shape[2])
 
         if self.logit_scale is not None:
             attn = F.normalize(q, dim=-1) @ F.normalize(k, dim=-1).transpose(-1, -2)
