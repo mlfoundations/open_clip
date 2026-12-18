@@ -173,8 +173,8 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
         end = time.time()
         batch_count = i_accum + 1
         last_batch = batch_count == num_batches_per_epoch
-        is_console_step = console_every and (i_accum % console_every == 0 or last_batch)
-        is_metric_step = metric_every and (i_accum % metric_every == 0 or last_batch)
+        is_console_step = console_every > 0 and (i_accum % console_every == 0 or last_batch)
+        is_metric_step = metric_every > 0 and (i_accum % metric_every == 0 or last_batch)
 
         if is_console_step or is_metric_step:
             reduced = reduce_losses_for_logging(losses, args.world_size)

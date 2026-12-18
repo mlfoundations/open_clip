@@ -391,8 +391,8 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
         state.global_step = step + 1
         state.samples_seen += step_batch_size * args.world_size
         last_batch = batch_count == num_batches_per_epoch
-        is_console_step = console_every and (i_accum % console_every == 0 or last_batch)
-        is_metric_step = metric_every and (i_accum % metric_every == 0 or last_batch)
+        is_console_step = console_every > 0 and (i_accum % console_every == 0 or last_batch)
+        is_metric_step = metric_every > 0 and (i_accum % metric_every == 0 or last_batch)
 
         if is_console_step or is_metric_step:
             reduced = reduce_losses_for_logging(losses, args.world_size)
