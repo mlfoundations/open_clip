@@ -807,7 +807,8 @@ def packed_caption_loss(
     hidden = model.out_proj(model.trunk(combined, attn_mask, cos, sin, prefix_tokens))  # (B, T, text_embed_dim)
 
     pred_dst = (cols[None, :] >= (k - 1)[:, None]) & (cols[None, :] < (k + m - 1)[:, None])  # (B, T)
-    text_src = torch.arange(text.shape[1], device=text.device)[None, :] < m[:, None]         # (B, Nt)
+    text_cols = torch.arange(text.shape[1], device=text.device)[None, :]
+    text_src = (text_cols >= (k == 0).long()[:, None]) & (text_cols < m[:, None])            # (B, Nt)
     pred = hidden[pred_dst]   # (sum(m), D) row-major
     target = text[text_src]   # (sum(m),) valid caption tokens, row-major aligned (all valid -> no ignore)
     return fused_linear_cross_entropy(
