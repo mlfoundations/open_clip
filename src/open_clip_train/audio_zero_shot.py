@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Dict, List, Optional, Sequence
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset
@@ -125,11 +126,14 @@ def _extract_audio_array_and_rate(sample: Dict, audio_key: str):
 
     if isinstance(audio, dict) and "array" not in audio and (audio.get("bytes") or audio.get("path")):
         # undecoded HF Audio column (decode=False): {"bytes", "path"}
-        return load_audio(audio["bytes"] or audio["path"])
+        return load_audio(audio.get("bytes") or audio["path"])
 
     if isinstance(audio, dict):
         array = audio["array"]
-        sample_rate = audio["sampling_rate"]
+        sample_rate = audio.get("sampling_rate", sample.get("sampling_rate"))
+    elif isinstance(audio, (np.ndarray, torch.Tensor)):
+        array = audio
+        sample_rate = sample.get("sampling_rate")
     else:
         try:
             array = audio["array"]
