@@ -110,6 +110,10 @@ class AudioPreprocess:
     def _fill_waveform(self, waveform):
         if len(waveform) >= self.clip_samples:
             return waveform[:self.clip_samples]
+        if len(waveform) == 0:
+            if self.data_fill not in ("repeat", "repeatpad", "pad"):
+                raise ValueError(f"Unsupported audio fill mode: {self.data_fill}")
+            return waveform.new_zeros(self.clip_samples)
         if self.data_fill == "repeat":
             repeats = int(np.ceil(self.clip_samples / len(waveform)))
             waveform = waveform.repeat(repeats)[:self.clip_samples]

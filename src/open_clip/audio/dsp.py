@@ -46,6 +46,8 @@ def resample(waveform: torch.Tensor, orig_freq: int, new_freq: int) -> torch.Ten
         return waveform
     if not waveform.is_floating_point():
         raise TypeError(f"Expected a floating point waveform, got {waveform.dtype}.")
+    if waveform.shape[-1] == 0:
+        return waveform
     gcd = math.gcd(int(orig_freq), int(new_freq))
     orig, new = int(orig_freq) // gcd, int(new_freq) // gcd
     kernel, width = _sinc_resample_kernel(orig, new, waveform.dtype)
@@ -215,6 +217,8 @@ class LogMelFrontend(nn.Module):
         self.pad_mode = pad_mode
         self.ref = float(ref)
         self.amin = float(amin)
+        if top_db is not None and top_db < 0:
+            raise ValueError(f"top_db must be non-negative, got {top_db}.")
         self.top_db = top_db
 
         self.register_buffer("window", self._build_window(), persistent=False)
@@ -264,7 +268,7 @@ class LogMelFrontend(nn.Module):
             if self.ref != 1.0:
                 log_spec = log_spec - 10.0 * math.log10(max(self.amin, self.ref))
             if self.top_db is not None:
-                log_spec = torch.maximum(log_spec, log_spec.amax() - self.top_db)
+                log_spec = torch.maximum(log_spec, log_spec.amax(dim=(-2, -1), keepdim=True) - self.top_db)
             return log_spec
 
 
