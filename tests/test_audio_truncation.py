@@ -112,3 +112,22 @@ def test_audio_transform_eval_respects_fill_policy():
     out = transform((_waveform([1, 2, 3]), 8))
 
     assert torch.equal(out["waveform"], torch.tensor([1, 2, 3, 1, 2, 3, 0, 0], dtype=torch.float32))
+
+
+@pytest.mark.parametrize("mode", ["pad", "repeat", "repeatpad"])
+def test_audio_preprocess_empty_waveform_fill_modes(mode):
+    cfg = _cfg()
+    preprocess = make_audio_preprocess(cfg, data_fill=mode)
+    out = preprocess((torch.zeros((1, 0), dtype=torch.float32), cfg.sample_rate))
+
+    assert out["longer"] is False
+    assert torch.equal(out["waveform"], torch.zeros(cfg.clip_samples, dtype=torch.float32))
+
+
+def test_audio_preprocess_empty_waveform_with_resampling():
+    cfg = _cfg()
+    preprocess = make_audio_preprocess(cfg, data_fill="repeatpad")
+    out = preprocess((torch.zeros((1, 0), dtype=torch.float32), cfg.sample_rate * 2))
+
+    assert out["longer"] is False
+    assert torch.equal(out["waveform"], torch.zeros(cfg.clip_samples, dtype=torch.float32))

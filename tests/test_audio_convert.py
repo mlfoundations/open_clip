@@ -160,6 +160,30 @@ def test_spec_augmentation_masking_and_eval_noop():
     assert spec.min().item() >= spec.max().item() - 80.0 - 1e-4
 
 
+def test_logmel_frontend_top_db_is_per_sample_and_validated():
+    from open_clip.audio.dsp import LogMelFrontend, resample
+
+    with pytest.raises(ValueError, match="top_db"):
+        LogMelFrontend(sample_rate=16000, n_fft=256, hop_length=128, n_mels=16, top_db=-1.0)
+
+    torch.manual_seed(0)
+    fe = LogMelFrontend(sample_rate=16000, n_fft=256, hop_length=128, n_mels=16, top_db=80.0)
+    loud = torch.randn(1, 3200)
+    quiet = torch.randn(1, 3200) * 1e-4
+    solo_loud = fe(loud)
+    solo_quiet = fe(quiet)
+    batched = fe(torch.cat([loud, quiet], dim=0))
+
+    torch.testing.assert_close(batched[0], solo_loud[0])
+    torch.testing.assert_close(batched[1], solo_quiet[0])
+
+    for shape in ((0,), (1, 0), (2, 0)):
+        empty = torch.zeros(shape, dtype=torch.float32)
+        out = resample(empty, 16000, 48000)
+        assert out.shape == shape
+        assert out.dtype == empty.dtype
+
+
 def test_logmel_frontend_reference_and_buffer_lifecycle():
     """Unconditional CI check against golden librosa/torchlibrosa values, plus buffer lifecycle and edge cases."""
     import math
