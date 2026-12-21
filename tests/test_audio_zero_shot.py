@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import numpy as np
+import pytest
 import torch
 from torch import nn
 
@@ -96,6 +98,26 @@ def test_hf_audio_dataset_wrapper_and_classnames():
     assert classnames == ["dog bark", "vacuum cleaner"]
     assert batch["audio"]["waveform"].shape == (2, 2)
     assert torch.equal(batch["target"], torch.tensor([0, 1]))
+
+
+@pytest.mark.parametrize("audio", [np.array([0.25, -0.5]), torch.tensor([0.25, -0.5]), {"array": [0.25, -0.5]}])
+def test_hf_audio_dataset_uses_top_level_sampling_rate(audio):
+    dataset = [{"audio": audio, "sampling_rate": 16000, "target": 0}]
+    wrapped = audio_zero_shot.HFAudioClassificationDataset(dataset, transform=lambda pair: pair)
+    waveform, sample_rate = wrapped[0]["audio"]
+    assert sample_rate == 16000
+    torch.testing.assert_close(waveform, torch.tensor([[0.25, -0.5]]))
+
+
+def test_hf_audio_dataset_accepts_path_without_bytes(tmp_path):
+    soundfile = pytest.importorskip("soundfile")
+    path = tmp_path / "sample.wav"
+    soundfile.write(path, [0.25, -0.5], 16000)
+    dataset = [{"audio": {"path": str(path)}, "target": 0}]
+    wrapped = audio_zero_shot.HFAudioClassificationDataset(dataset, transform=lambda pair: pair)
+    waveform, sample_rate = wrapped[0]["audio"]
+    assert sample_rate == 16000
+    torch.testing.assert_close(waveform, torch.tensor([[0.25, -0.5]]))
 
 
 def test_hf_audio_dataset_wrapper_accepts_decoder_like_audio():
