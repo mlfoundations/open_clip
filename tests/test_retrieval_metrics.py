@@ -139,6 +139,21 @@ def test_chunked_metrics_match_full_matrix_tie_ranking():
     _assert_metrics_close(actual, expected)
 
 
+@pytest.mark.parametrize("chunk_size", [2, 3, 5])
+def test_paired_retrieval_ranks_break_partial_ties_by_global_index(chunk_size):
+    from open_clip_train.metrics import _paired_retrieval_ranks
+
+    # Repeated embeddings tie both within a chunk and across chunk boundaries.
+    features = torch.eye(2)
+    image_features = features[[0, 1, 0, 1, 0]]
+    text_features = features[[0, 0, 0, 1, 1]]
+
+    i2t, t2i = _paired_retrieval_ranks(image_features, text_features, 1.0, chunk_size)
+
+    np.testing.assert_array_equal(i2t, [0, 3, 2, 0, 4])
+    np.testing.assert_array_equal(t2i, [0, 3, 1, 1, 4])
+
+
 def test_zero_chunk_size_matches_chunked_metrics():
     from open_clip_train.metrics import get_clip_metrics
 
