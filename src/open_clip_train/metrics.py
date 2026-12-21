@@ -92,6 +92,16 @@ def _iter_feature_chunks(features, chunk_size):
         yield chunk_start, chunk_start + part_size, _cat_chunk(parts)
 
 
+def _ranks_within_chunk(scores, targets):
+    # Ties favor earlier candidates: columns to the left for image queries,
+    # rows above the diagonal for text queries.
+    better_text = scores > targets[:, None]
+    better_text |= (scores == targets[:, None]).tril_(-1)
+    better_image = scores > targets[None, :]
+    better_image |= (scores == targets[None, :]).triu_(1)
+    return better_text.sum(dim=1), better_image.sum(dim=0)
+
+
 def _paired_retrieval_ranks(
         image_features,
         text_features,
@@ -120,8 +130,8 @@ def _paired_retrieval_ranks(
         device = torch.device(device)
     retrieval_dtype = _resolve_retrieval_dtype(retrieval_dtype, first_feature.dtype)
     chunk_size = _resolve_chunk_size(chunk_size, num_items)
-    image_to_text_ranks = torch.empty(num_items, dtype=torch.long)
-    text_to_image_ranks = torch.zeros(num_items, device=device, dtype=torch.long)
+    image_to_text_ranks = torch.empty(num_items, device=device, dtype=torch.long)
+    text_to_image_ranks = torch.empty_like(image_to_text_ranks)
 
     scale = torch.as_tensor(
         logit_scale,
@@ -130,6 +140,8 @@ def _paired_retrieval_ranks(
     )
     targets = torch.empty(num_items, device=device, dtype=retrieval_dtype)
 
+    # Count the diagonal blocks while computing the paired scores, so each
+    # block is evaluated once and only the per-item targets need to survive.
     paired_chunks = zip(
         _iter_feature_chunks(image_features, chunk_size),
         _iter_feature_chunks(text_features, chunk_size),
@@ -138,35 +150,29 @@ def _paired_retrieval_ranks(
         assert image_start == text_start and image_end == text_end
         image = _to_device(image_chunk, device, retrieval_dtype)
         text = _to_device(text_chunk, device, retrieval_dtype)
-        paired_scores = scale * (image @ text.T)
-        targets[image_start:image_end] = paired_scores.diagonal()
+        scores = scale * (image @ text.T)
+        rows = slice(image_start, image_end)
+        targets[rows] = scores.diagonal()
+        image_to_text_ranks[rows], text_to_image_ranks[rows] = _ranks_within_chunk(scores, targets[rows])
+        del scores
 
-    for image_start, image_end, image_chunk in _iter_feature_chunks(image_features, chunk_size):
-        image = _to_device(image_chunk, device, retrieval_dtype)
-        image_target = targets[image_start:image_end]
-        image_rank = torch.zeros(image.shape[0], device=device, dtype=torch.long)
-        image_query_idx = torch.arange(image_start, image_end, device=device)[:, None]
+    if chunk_size < num_items:
+        for image_start, image_end, image_chunk in _iter_feature_chunks(image_features, chunk_size):
+            image = _to_device(image_chunk, device, retrieval_dtype)
+            image_rows = slice(image_start, image_end)
+            for text_start, text_end, text_chunk in _iter_feature_chunks(text_features, chunk_size):
+                if image_start == text_start:
+                    continue
+                text = _to_device(text_chunk, device, retrieval_dtype)
+                text_rows = slice(text_start, text_end)
+                scores = scale * (image @ text.T)
+                # Disjoint chunks are ordered, so all ties favor the earlier chunk.
+                image_cmp, text_cmp = (torch.ge, torch.gt) if text_start < image_start else (torch.gt, torch.ge)
+                image_to_text_ranks[image_rows] += image_cmp(scores, targets[image_rows, None]).sum(dim=1)
+                text_to_image_ranks[text_rows] += text_cmp(scores, targets[None, text_rows]).sum(dim=0)
+                del scores
 
-        for text_start, text_end, text_chunk in _iter_feature_chunks(text_features, chunk_size):
-            text = _to_device(text_chunk, device, retrieval_dtype)
-            text_query_idx = torch.arange(text_start, text_end, device=device)[None, :]
-            scores = scale * (image @ text.T)
-            text_candidate_idx = torch.arange(text_start, text_end, device=device)[None, :]
-            image_candidate_idx = torch.arange(image_start, image_end, device=device)[:, None]
-            greater_image = (
-                (scores > image_target[:, None]) |
-                ((scores == image_target[:, None]) & (text_candidate_idx < image_query_idx))
-            )
-            greater_text = (
-                (scores > targets[text_start:text_end][None, :]) |
-                ((scores == targets[text_start:text_end][None, :]) & (image_candidate_idx < text_query_idx))
-            )
-            image_rank += greater_image.sum(dim=1)
-            text_to_image_ranks[text_start:text_end] += greater_text.sum(dim=0)
-
-        image_to_text_ranks[image_start:image_end] = image_rank.cpu()
-
-    return image_to_text_ranks.numpy(), text_to_image_ranks.cpu().numpy()
+    return image_to_text_ranks.cpu().numpy(), text_to_image_ranks.cpu().numpy()
 
 
 def _add_rank_metrics(metrics, name, ranks):
