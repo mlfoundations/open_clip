@@ -1,7 +1,7 @@
 import pytest
 import torch
 from PIL import Image
-from torchvision.transforms import InterpolationMode
+from torchvision.transforms import Compose, InterpolationMode
 
 from open_clip.transform import image_transform
 
@@ -26,3 +26,25 @@ def test_image_transform_uint8_tensor(kwargs):
     transform = image_transform(32, mean=0.0, std=1.0, **kwargs)
     image = transform(torch.full((3, 48, 48), 255, dtype=torch.uint8))
     assert torch.equal(image, torch.ones(3, 32, 32))
+
+
+@pytest.mark.parametrize("fill_color", [0, 255])
+@pytest.mark.parametrize("resize_mode", ["shortest", "longest", "squash"])
+@pytest.mark.parametrize("mode", ["1", "P", "PA", "CMYK"])
+def test_image_transform_eval_converts_mode_before_resize(mode, resize_mode, fill_color):
+    # Resizing and padding must honour interpolation and fill_color, not act on palette indices, 1-bit pixels or inks.
+    ramp = torch.arange(256, dtype=torch.uint8).expand(192, 256)
+    image = Image.fromarray(torch.stack([ramp, ramp.flip(1), ramp // 2], dim=-1).numpy()).convert(mode)
+    transform = image_transform(64, is_train=False, mean=0.0, std=1.0, resize_mode=resize_mode, fill_color=fill_color)
+    output = transform(image)
+    assert torch.equal(output, transform(image.convert("RGB")))
+    if resize_mode == "longest":
+        assert torch.equal(output[:, 0], torch.full((3, 64), fill_color / 255))
+
+
+@pytest.mark.parametrize("resize_mode, size", [("shortest", 64), ("longest", (64, 64)), ("squash", (64, 64))])
+def test_image_transform_eval_keeps_transforms_and_repr(resize_mode, size):
+    # Callers read transforms[0].size, and scripts/linear_probe.py compares the saved repr.
+    transform = image_transform(64, is_train=False, resize_mode=resize_mode)
+    assert transform.transforms[0].size == size
+    assert repr(transform) == repr(Compose(transform.transforms))
