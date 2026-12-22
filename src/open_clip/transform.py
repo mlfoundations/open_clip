@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 import torchvision.transforms.functional as F
+from PIL import Image
 from torchvision.transforms import Normalize, Compose, RandomResizedCrop, InterpolationMode, ToTensor, Resize, \
     CenterCrop, ColorJitter, Grayscale
 
@@ -341,6 +342,25 @@ class MaybeToTensor(ToTensor):
         return f"{self.__class__.__name__}()"
 
 
+class EvalCompose(Compose):
+    """Compose that converts palette, 1-bit and CMYK PIL images to RGB before the first transform.
+
+    PIL resizes '1' and 'P' images with nearest regardless of the requested interpolation, resizes 'PA' on palette
+    indices, and padding writes fill_color in the source mode ('P' index, 'CMYK' ink).
+
+    The conversion is not an entry in `transforms`, and the repr is that of a plain Compose, because callers index
+    `transforms` and scripts/linear_probe.py compares the saved repr.
+    """
+
+    def __call__(self, img):
+        if isinstance(img, Image.Image) and img.mode in ('1', 'P', 'PA', 'CMYK'):
+            img = img.convert('RGB')
+        return super().__call__(img)
+
+    def __repr__(self) -> str:
+        return repr(Compose(self.transforms))
+
+
 class color_jitter(object):
     """
     Apply Color Jitter to the PIL image with a specified probability.
@@ -498,7 +518,7 @@ def image_transform(
             MaybeToTensor(),
             normalize,
         ])
-        return Compose(transforms)
+        return EvalCompose(transforms)
 
 
 def image_transform_v2(
