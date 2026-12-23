@@ -103,7 +103,9 @@ def log_mel_spectrogram(
     mel_spec = filters @ magnitudes
 
     log_spec = torch.clamp(mel_spec, min=1e-10).log10()
-    log_spec = torch.maximum(log_spec, log_spec.max() - 8.0)
+    # Clamp the dynamic range per waveform: a batch-wide max would make each sample
+    # depend on the loudest one in its batch (cf. LogMelFrontend in dsp.py).
+    log_spec = torch.maximum(log_spec, log_spec.amax(dim=(-2, -1), keepdim=True) - 8.0)
     log_spec = (log_spec + 4.0) / 4.0
     return log_spec
 

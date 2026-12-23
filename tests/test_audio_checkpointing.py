@@ -88,3 +88,18 @@ def test_whisper_attention_padding_mask(monkeypatch, use_sdpa):
     future_values[0, 2] += 7.0
     out_future, _ = attention.qkv_attention(q, k, future_values, mask)
     assert not torch.allclose(out_future[0, 0], out[0, 0])
+
+
+def test_whisper_log_mel_dynamic_range_is_per_sample():
+    """The log-mel floor must come from each waveform, not from the loudest one in the batch."""
+    from open_clip.audio.whisper import log_mel_spectrogram
+
+    torch.manual_seed(0)
+    loud = torch.randn(1, 16000)
+    quiet = torch.randn(1, 16000) * 1e-4
+    batched = log_mel_spectrogram(torch.cat([loud, quiet], dim=0))
+
+    torch.testing.assert_close(batched[0], log_mel_spectrogram(loud)[0])
+    torch.testing.assert_close(batched[1], log_mel_spectrogram(quiet)[0])
+    # unbatched input keeps the same values as a single-row batch
+    torch.testing.assert_close(log_mel_spectrogram(quiet[0]), log_mel_spectrogram(quiet)[0])
