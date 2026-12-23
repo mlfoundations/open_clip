@@ -77,6 +77,20 @@ def test_csvdataset_getitem_stringifies_numeric_caption(tmp_path):
     assert received[0] == "0"
 
 
+def test_csvdataset_keeps_caption_text_verbatim(tmp_path):
+    """Captions that pandas would parse as missing values or numbers reach the tokenizer unchanged."""
+    captions = ["a dog", "", "None", "null", "N/A", "nan", "007"]
+    numeric_captions = ["1984", "", "007"]
+    p = tmp_path / "0.png"
+    Image.new("RGB", (4, 4)).save(p)
+
+    for i, expected in enumerate((captions, numeric_captions)):
+        csv_path = tmp_path / f"{i}.tsv"
+        csv_path.write_text("filepath\tcaption\n" + "".join(f"{p}\t{c}\n" for c in expected))
+        ds = CsvDataset(csv_path, transforms.ToTensor(), "filepath", "caption", sep="\t", tokenizer=lambda xs: xs)
+        assert [ds[j]["text"] for j in range(len(ds))] == expected
+
+
 def test_csvdataset_getitem_converts_to_rgb(tmp_path):
     """Grayscale images load as RGB; timm and NaFlex transforms do not convert."""
     p = tmp_path / "gray.png"
