@@ -56,6 +56,14 @@ def test_simple_tokenizer_additional_special_tokens_with_regex_chars():
     assert tokenizer.encode("<|image|> a dog") == [image_id, *base.encode("a dog")]
 
 
+def test_simple_tokenizer_additional_special_tokens_uppercase():
+    base = SimpleTokenizer()
+    tokenizer = SimpleTokenizer(additional_special_tokens=["[MASK]"])
+
+    # the default clean function lowercases the text, the token keeps its registered spelling
+    assert tokenizer.encode("a [MASK] b") == [*base.encode("a"), tokenizer.encoder["[MASK]"], *base.encode("b")]
+
+
 @pytest.mark.parametrize("reduction_mask", ["simple", "random", "shuffle"])
 def test_simple_tokenizer_body_only_reduction_mask(reduction_mask):
     tokenizer = SimpleTokenizer(context_length=4, reduction_mask=reduction_mask)
