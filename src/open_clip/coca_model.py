@@ -14,6 +14,7 @@ from .transformer import (
     QuickGELU,
     ModernMultimodalTransformer,
     MultimodalTransformer,
+    _set_group_requires_grad,
 )
 from .loss import fused_caption_loss
 from .model import CLIPTextCfg, CLIPVisionCfg, _build_vision_tower, _build_text_tower, _forward_tower_intermediates
@@ -253,6 +254,20 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
         self.eos_id = getattr(self.text, 'eos_id', None)
 
         self.context_length = multimodal_cfg.context_length
+
+    def lock_image_tower(self, unlocked_groups: int = 0, freeze_bn_stats: bool = False):
+        # lock image tower as per LiT - https://arxiv.org/abs/2111.07991
+        if self.attn_pool is not None:
+            # timm towers: the poolers live on this model, not in visual.layer_groups(). They are the image
+            # head, so they count as the top group (like the native tower's poolers).
+            poolers = (self.pool_norm, self.attn_pool, self.attn_pool_contrastive)
+            _set_group_requires_grad(poolers, requires_grad=unlocked_groups > 0)
+            unlocked_groups = max(unlocked_groups - 1, 0)
+        self.visual.lock(unlocked_groups=unlocked_groups, freeze_bn_stats=freeze_bn_stats)
+
+    def lock_text_tower(self, unlocked_layers: int = 0, freeze_layer_norm: bool = True, pooler_in_head: bool = True):
+        # only the contrastive text tower, the caption decoder (text_decoder) stays trainable
+        self.text.lock(unlocked_layers, freeze_layer_norm, pooler_in_head)
 
     def set_grad_checkpointing(self, enable: bool = True, impl: str = 'inline'):
         self.visual.set_grad_checkpointing(enable, impl=impl)
