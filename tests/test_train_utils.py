@@ -8,11 +8,13 @@ import numpy as np
 import pytest
 import torch
 
+from open_clip import factory
 from open_clip.model_traits import CLIP_TRAITS, get_model_traits
 from open_clip.task import CLIPTask, unwrap_model
 from open_clip_train import file_utils, legacy_main, legacy_train, main, train
 from open_clip_train.audio_data import AudioCaptionTokenizer
 from open_clip_train.params import parse_args
+from test_data_csv import _make_csv
 from util_test import VariableTokenizer, create_tiny_model
 
 
@@ -112,6 +114,35 @@ def test_remote_checkpoint_selection(entrypoint, monkeypatch):
     assert entrypoint.get_latest_checkpoint("s3://bucket/run", True) == "s3://bucket/run/epoch_10.pt"
     response.returncode = 1
     assert entrypoint.get_latest_checkpoint("s3://bucket/run", True) is None
+
+
+@pytest.mark.parametrize("entrypoint,trainer", [(main, train), (legacy_main, legacy_train)])
+def test_eval_only_run_logs_to_wandb(entrypoint, trainer, tmp_path, monkeypatch):
+    monkeypatch.setitem(factory._MODEL_CONFIGS, "tiny-clip", dict(
+        embed_dim=16,
+        vision_cfg=dict(image_size=32, patch_size=16, width=32, head_width=16, layers=1),
+        text_cfg=dict(context_length=8, vocab_size=49408, width=32, heads=2, layers=1),
+    ))
+    configs, logged = [], []
+    wandb = SimpleNamespace(
+        __name__="wandb",
+        init=lambda **kwargs: configs.append(dict(kwargs["config"])),
+        log=lambda values, step=None: logged.append((values, step)),
+        save=lambda path: None,
+    )
+    monkeypatch.setattr(entrypoint, "wandb", wandb)
+    monkeypatch.setattr(trainer, "wandb", wandb)
+    monkeypatch.setattr(entrypoint, "setup_logging", lambda *args, **kwargs: None)
+
+    entrypoint.main([
+        "--device", "cpu", "--precision", "fp32", "--workers", "0", "--batch-size", "2",
+        "--model", "tiny-clip", "--logs", str(tmp_path / "logs"), "--name", "eval", "--report-to", "wandb",
+        "--val-data", str(_make_csv(tmp_path, n=4)), "--csv-caption-key", "caption",
+    ])
+
+    assert configs[0]["val_sz"] == 4 and "train_sz" not in configs[0]
+    (values, step), = logged
+    assert values["val/num_samples"] == 4 and step is None
 
 
 @pytest.mark.parametrize("variable", [False, True])
