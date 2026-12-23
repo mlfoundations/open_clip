@@ -161,7 +161,9 @@ class CsvDataset(Dataset):
             output_text_mask: bool = False,
     ):
         _logger.debug(f'Loading csv data from {input_filename}.')
-        df = pd.read_csv(input_filename, sep=sep)
+        # Read both columns as plain text. The pandas defaults turn blank, "None", "null" or "N/A" captions into
+        # NaN (tokenized as "nan") and reformat numeric ones ("1984" -> "1984.0").
+        df = pd.read_csv(input_filename, sep=sep, dtype={img_key: str, caption_key: str}, keep_default_na=False)
 
         # Keep as pandas Series rather than converting to Python lists.
         # Python lists of strings cause copy-on-write memory duplication in
