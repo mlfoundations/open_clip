@@ -348,3 +348,23 @@ def test_logmel_frontend_parity_with_torchlibrosa():
         assert frontend.window.dtype == torch.float32
         assert frontend.mel_fb.dtype == torch.float32
         torch.testing.assert_close(frontend(wavs), ref, atol=1e-4, rtol=0)
+
+
+def test_iaff_uses_global_att2_and_raises_value_error():
+    from open_clip.audio.fusion import AFF, iAFF
+
+    iaff = iAFF(channels=8, r=2, type="2D")
+    b1 = int(iaff.global_att[2].num_batches_tracked)
+    b2 = int(iaff.global_att2[2].num_batches_tracked)
+    a = torch.randn(2, 8, 4, 4, requires_grad=True)
+    b = torch.randn(2, 8, 4, 4, requires_grad=True)
+    iaff(a, b).sum().backward()
+
+    assert all(p.grad is not None for p in iaff.global_att2.parameters())
+    assert int(iaff.global_att[2].num_batches_tracked) - b1 == 1
+    assert int(iaff.global_att2[2].num_batches_tracked) - b2 == 1
+
+    with pytest.raises(ValueError):
+        iAFF(type="3D")
+    with pytest.raises(ValueError):
+        AFF(type="3D")
