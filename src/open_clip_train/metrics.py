@@ -1,3 +1,5 @@
+from collections.abc import Iterator
+
 import numpy as np
 import torch
 
@@ -110,6 +112,13 @@ def _paired_retrieval_ranks(
         device=None,
         retrieval_dtype=torch.float32,
 ):
+    # Shape validation and ranking both traverse the chunks. Keep references
+    # to tensors from one-shot iterators so validation doesn't exhaust them.
+    if isinstance(image_features, Iterator):
+        image_features = tuple(image_features)
+    if isinstance(text_features, Iterator):
+        text_features = tuple(text_features)
+
     image_shape = _feature_shape(image_features)
     text_shape = _feature_shape(text_features)
     if image_shape != text_shape:
