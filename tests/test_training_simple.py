@@ -46,6 +46,12 @@ def test_training_text_attention_mask_rejected_for_clip(tmp_path):
         _train('RN50', tmp_path, '--text-attention-mask')
 
 
+def test_training_lock_text_rejected_for_mammut(tmp_path):
+    """MaMMUT has one decoder for both text passes, there is no separate text tower to lock."""
+    with pytest.raises(ValueError, match='--lock-text requires'):
+        _train('mammut2_ViT-B-32', tmp_path, '--lock-text')
+
+
 @pytest.mark.skipif(sys.platform.startswith('darwin'), reason="macos pickle bug with locals")
 def test_training_mt5(tmp_path):
     _train('mt5-base-ViT-B-32', tmp_path, '--lock-text', '--lock-text-unlocked-layers', '2')

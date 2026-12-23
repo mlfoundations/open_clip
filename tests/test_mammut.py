@@ -66,6 +66,19 @@ def test_mammut_honors_variable_text_config(mm_cfg, variable_text):
 
 
 @pytest.mark.parametrize('mm_cfg', ARCH_CFGS, ids=ARCH_IDS)
+def test_mammut_lock_image_tower(mm_cfg):
+    """--lock-image freezes the vision tower only; the decoder and its image projection keep training."""
+    model = _tiny_model(mm_cfg)
+    trainable = lambda: {n for n, p in model.named_parameters() if p.requires_grad}
+    everything = trainable()
+    visual = {n for n in everything if n.startswith('visual.')}
+    model.lock_image_tower()
+    assert trainable() == everything - visual
+    model.lock_image_tower(unlocked_groups=1)
+    assert trainable() & visual == {'visual.proj'}
+
+
+@pytest.mark.parametrize('mm_cfg', ARCH_CFGS, ids=ARCH_IDS)
 def test_mammut_output_contract(mm_cfg):
     """Forward returns the CoCa-style dict with full-length caption logits."""
     model = _tiny_model(mm_cfg)

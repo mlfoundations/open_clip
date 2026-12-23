@@ -118,6 +118,26 @@ def test_coca2_naflex_padding_invariance(pool):
     torch.testing.assert_close(out_a['logits'], out_b['logits'], rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.parametrize('pool', ['cascade', 'parallel'])
+def test_coca2_naflex_lock_image_tower(pool):
+    """With a timm tower the poolers live on the model: they lock with the image tower, as its top group."""
+    model = _tiny_model(pool)
+    trainable = lambda: {n for n, p in model.named_parameters() if p.requires_grad}
+    everything = trainable()
+    poolers = {n for n in everything if n.startswith(('pool_norm.', 'attn_pool.', 'attn_pool_contrastive.'))}
+    image = poolers | {n for n in everything if n.startswith('visual.')}
+    assert poolers
+
+    model.lock_image_tower()
+    assert trainable() == everything - image
+    model.lock_image_tower(unlocked_groups=1)
+    assert trainable() & image == poolers
+    model.lock_image_tower(unlocked_groups=2)
+    assert poolers < trainable() & image < image
+    model.lock_image_tower()
+    assert trainable() == everything - image
+
+
 def test_coca2_naflex_dense_tensor_input():
     """Tensor input rides token mode with patch_valid=None (all patches real)."""
     model = _tiny_model()

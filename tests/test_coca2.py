@@ -149,6 +149,46 @@ def test_vision_lock_includes_attentional_poolers():
     assert names[-1] == 'proj'
 
 
+def _trainable(model):
+    return {n for n, p in model.named_parameters() if p.requires_grad}
+
+
+@pytest.mark.parametrize('mode', [True, 'cascade', 'parallel'])
+def test_coca_lock_towers(mode):
+    """--lock-image / --lock-text call these on the model; the caption decoder is never locked."""
+    model = _tiny_coca(attentional_pool=mode)
+    everything = _trainable(model)
+    visual = {n for n in everything if n.startswith('visual.')}
+    text = {n for n in everything if n.startswith('text.')}
+
+    model.lock_image_tower()
+    assert _trainable(model) == everything - visual
+    model.lock_image_tower(unlocked_groups=1)
+    head = _trainable(model) & visual
+    assert head and all(n.startswith(('visual.attn_pool', 'visual.proj')) for n in head)
+    model.lock_image_tower(unlocked_groups=100)
+    assert _trainable(model) == everything
+
+    model.lock_text_tower()
+    assert _trainable(model) == everything - text
+    model.lock_text_tower(unlocked_layers=1)
+    assert _trainable(model) & text == {'text.text_projection'}
+
+
+def test_coca_lock_image_tower_training_step():
+    model = _tiny_coca(attentional_pool='cascade').train()
+    model.lock_image_tower()
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
+    out = model(torch.randn(2, 3, 64, 64), torch.randint(1, 60, (2, 16)))
+    (out['image_features'] @ out['text_features'].T).sum().add(out['logits'].square().mean()).backward()
+    optimizer.step()
+    changed = {n for n, p in model.named_parameters() if not torch.equal(before[n], p)}
+    assert not any(n.startswith('visual.') for n in changed)
+    assert any(n.startswith('text.') for n in changed)
+    assert any(n.startswith('text_decoder.') for n in changed)
+
+
 def test_correct_cls_mask_config_plumbing():
     """correct_cls_mask now flows config -> tower (it previously wasn't a CLIPTextCfg field at all)."""
     legacy = _tiny_coca(seed=0)

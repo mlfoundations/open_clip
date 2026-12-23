@@ -144,6 +144,11 @@ class MaMMUT(MultimodalGenerationMixin, nn.Module):
         # than cfg: it is a compile-time training concern, not part of the model definition.
         self.pass_graph_break = False
 
+    def lock_image_tower(self, unlocked_groups: int = 0, freeze_bn_stats: bool = False):
+        # lock image tower as per LiT - https://arxiv.org/abs/2111.07991
+        # map_viz2txt_kv feeds the decoder's cross-attention, it is not part of the image tower and stays trainable
+        self.visual.lock(unlocked_groups=unlocked_groups, freeze_bn_stats=freeze_bn_stats)
+
     def set_grad_checkpointing(self, enable: bool = True, impl: str = 'inline'):
         self.visual.set_grad_checkpointing(enable, impl=impl)
         self.text.set_grad_checkpointing(enable, impl=impl)
