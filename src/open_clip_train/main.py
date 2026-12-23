@@ -591,7 +591,8 @@ def main(args):
     wb = get_wandb_backend(args)  # wandb or trackio (same API), or None; asserts the selected one is installed
     if wb is not None and is_master(args):
         _logger.debug(f'Starting {wb.__name__}.')
-        args.train_sz = data["train"].dataloader.num_samples
+        if 'train' in data:
+            args.train_sz = data["train"].dataloader.num_samples
         if args.val_data is not None:
             args.val_sz = data["val"].dataloader.num_samples
         # you will have to configure this for your project!
