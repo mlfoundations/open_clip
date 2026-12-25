@@ -399,3 +399,37 @@ def test_push_to_hf_hub_tiktoken_deletes_stale_hf_tokenizer_files(monkeypatch, r
     assert "tokenizer_config.json" in delete_patterns
     assert "vocab.json" in delete_patterns
     assert "merges.txt" in delete_patterns
+
+
+def test_push_pretrained_saves_model_config_overrides(monkeypatch, tmp_path):
+    """A model pushed with force_* overrides must reload with the same architecture and outputs."""
+    hf_push = importlib.import_module("open_clip.push_to_hf_hub")
+    model_name = "test-push-overrides"
+    model_cfg = {
+        "embed_dim": 32,
+        "vision_cfg": {"image_size": 32, "layers": 1, "width": 64, "head_width": 32, "patch_size": 8},
+        "text_cfg": {"context_length": 77, "vocab_size": 49408, "width": 64, "heads": 2, "layers": 1},
+    }
+    monkeypatch.setitem(open_clip.factory._MODEL_CONFIGS, model_name, model_cfg)
+    checkpoint = tmp_path / "trained.pt"
+    torch.save(open_clip.create_model(model_name).state_dict(), checkpoint)
+    overrides = dict(force_quick_gelu=True, force_image_size=64, force_context_length=32)
+
+    def save_locally(model, tokenizer, model_config, repo_id, **kwargs):
+        save_for_hf(model, tokenizer, model_config, repo_id, safe_serialization=False)
+
+    monkeypatch.setattr(hf_push, "push_to_hf_hub", save_locally)
+    saved_dir = tmp_path / "saved"
+    hf_push.push_pretrained_to_hf_hub(model_name, str(checkpoint), str(saved_dir), **overrides)
+
+    model, _ = open_clip.create_model_from_pretrained(model_name, pretrained=str(checkpoint), **overrides)
+    reloaded, _ = open_clip.create_model_from_pretrained(f"local-dir:{saved_dir}")
+    assert reloaded.visual.image_size == (64, 64)
+    assert reloaded.context_length == 32
+
+    torch.manual_seed(0)
+    image = torch.randn(1, 3, 64, 64)
+    text = torch.randint(1, 49000, (1, 32))
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded.encode_image(image), model.encode_image(image))
+        torch.testing.assert_close(reloaded.encode_text(text), model.encode_text(text))
