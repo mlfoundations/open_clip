@@ -92,6 +92,14 @@ def _iter_feature_chunks(features, chunk_size):
         yield chunk_start, chunk_start + part_size, _cat_chunk(parts)
 
 
+def _count_better(mask, dim):
+    # Boolean sums can cast the entire block to int64 on CPU. Each partial
+    # count is bounded by one axis of the block. The rank vectors stay int64.
+    if mask.device.type == "cpu" and mask.shape[dim] <= torch.iinfo(torch.int32).max:
+        return mask.sum(dim=dim, dtype=torch.int32)
+    return mask.sum(dim=dim)
+
+
 def _ranks_within_chunk(scores, targets):
     # Ties favor earlier candidates: columns to the left for image queries,
     # rows above the diagonal for text queries.
@@ -99,7 +107,7 @@ def _ranks_within_chunk(scores, targets):
     better_text |= (scores == targets[:, None]).tril_(-1)
     better_image = scores > targets[None, :]
     better_image |= (scores == targets[None, :]).triu_(1)
-    return better_text.sum(dim=1), better_image.sum(dim=0)
+    return _count_better(better_text, dim=1), _count_better(better_image, dim=0)
 
 
 def _paired_retrieval_ranks(
@@ -168,8 +176,8 @@ def _paired_retrieval_ranks(
                 scores = scale * (image @ text.T)
                 # Disjoint chunks are ordered, so all ties favor the earlier chunk.
                 image_cmp, text_cmp = (torch.ge, torch.gt) if text_start < image_start else (torch.gt, torch.ge)
-                image_to_text_ranks[image_rows] += image_cmp(scores, targets[image_rows, None]).sum(dim=1)
-                text_to_image_ranks[text_rows] += text_cmp(scores, targets[None, text_rows]).sum(dim=0)
+                image_to_text_ranks[image_rows] += _count_better(image_cmp(scores, targets[image_rows, None]), dim=1)
+                text_to_image_ranks[text_rows] += _count_better(text_cmp(scores, targets[None, text_rows]), dim=0)
                 del scores
 
     return image_to_text_ranks.cpu().numpy(), text_to_image_ranks.cpu().numpy()
