@@ -230,9 +230,16 @@ def push_pretrained_to_hf_hub(
         **kwargs,
     )
     model_config = get_model_config(model_name)
-    if pretrained == 'openai':
-        model_config['quick_gelu'] = True
     assert model_config
+    # the saved config must describe the model as built, including any create_model overrides
+    if pretrained == 'openai' or kwargs.get('force_quick_gelu'):
+        model_config['quick_gelu'] = True
+    if kwargs.get('force_image_size') is not None and 'vision_cfg' in model_config:
+        model_config['vision_cfg']['image_size'] = kwargs['force_image_size']
+    if kwargs.get('force_context_length') is not None:
+        for key in ('text_cfg', 'multimodal_cfg'):
+            if key in model_config:
+                model_config[key]['context_length'] = kwargs['force_context_length']
 
     tokenizer = get_tokenizer(model_name)
     if hf_tokenizer_self:
