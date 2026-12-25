@@ -154,6 +154,18 @@ def test_paired_retrieval_ranks_break_partial_ties_by_global_index(chunk_size):
     np.testing.assert_array_equal(t2i, [0, 3, 1, 1, 4])
 
 
+def test_retrieval_counts_accumulate_across_full_and_partial_chunks():
+    from open_clip_train.metrics import _paired_retrieval_ranks
+
+    # With every score tied, each earlier chunk contributes its entire size
+    # to the rank, and the final chunk contains just one pair.
+    features = torch.ones(2 * 257 + 1, 4)
+    ranks = _paired_retrieval_ranks(features, features, 1.0, chunk_size=257)
+    for direction in ranks:
+        assert direction.dtype == np.int64
+        np.testing.assert_array_equal(direction, np.arange(len(features)))
+
+
 def test_zero_chunk_size_matches_chunked_metrics():
     from open_clip_train.metrics import get_clip_metrics
 
