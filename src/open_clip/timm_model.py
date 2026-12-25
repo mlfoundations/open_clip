@@ -93,7 +93,8 @@ class TimmModel(nn.Module):
                 # reset global pool if pool config set, otherwise leave as network default
                 reset_kwargs = dict(global_pool=pool) if pool else {}
                 self.trunk.reset_classifier(0, **reset_kwargs)
-            prev_chs = self.trunk.num_features
+            # Trunks like MobileNetV3/V4 keep a layer after the pooling that is wider than num_features
+            prev_chs = self.trunk.head_hidden_size
 
         head_layers = OrderedDict()
 
