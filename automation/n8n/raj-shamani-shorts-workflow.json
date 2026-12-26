@@ -23,19 +23,12 @@
     },
     {
       "parameters": {
-        "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCshPyRiu9XTQb2gEagNt-3A",
-        "options": {
-          "response": {
-            "response": {
-              "responseFormat": "text"
-            }
-          }
-        }
+        "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCshPyRiu9XTQb2gEagNt-3A"
       },
       "id": "fetch-rss",
       "name": "Fetch channel RSS",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1.1,
       "position": [
         -300,
         0
@@ -43,24 +36,10 @@
     },
     {
       "parameters": {
-        "mode": "xmlToJson",
-        "options": {}
-      },
-      "id": "parse-rss",
-      "name": "Parse RSS",
-      "type": "n8n-nodes-base.xml",
-      "typeVersion": 1,
-      "position": [
-        -80,
-        0
-      ]
-    },
-    {
-      "parameters": {
-        "jsCode": "const feed = $json.feed ?? $json;\nconst entries = Array.isArray(feed.entry) ? feed.entry : (feed.entry ? [feed.entry] : []);\n\nreturn entries.map((entry) => {\n  const videoId = entry['yt:videoId'] ?? String(entry.id ?? '').split(':').pop();\n  const title = entry.title ?? '';\n  const publishedAt = entry.published ?? entry.updated ?? null;\n\n  return {\n    json: {\n      sourceChannel: '@rajshamani',\n      sourceChannelId: 'UCshPyRiu9XTQb2gEagNt-3A',\n      videoId,\n      title,\n      publishedAt,\n      sourceUrl: `https://www.youtube.com/watch?v=${videoId}`,\n      requestedFormat: '9:16',\n      requestedLanguages: ['en', 'hi'],\n      targetHookTitle: true,\n      publishMode: 'review',\n    }\n  };\n});"
+        "jsCode": "return $input.all().map(({ json: entry }) => {\n  const sourceUrl = entry.link ?? entry.id ?? '';\n  const videoId = new URL(sourceUrl).searchParams.get('v') ?? String(entry.id ?? '').split(':').pop();\n\n  return {\n    json: {\n      sourceChannel: '@rajshamani',\n      sourceChannelId: 'UCshPyRiu9XTQb2gEagNt-3A',\n      videoId,\n      title: entry.title ?? '',\n      publishedAt: entry.isoDate ?? entry.pubDate ?? null,\n      sourceUrl: `https://www.youtube.com/watch?v=${videoId}`,\n    }\n  };\n});"
       },
       "id": "normalize-videos",
-      "name": "Normalize latest videos",
+      "name": "Normalize channel videos",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
@@ -70,10 +49,10 @@
     },
     {
       "parameters": {
-        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst seenVideoIds = staticData.seenVideoIds ?? {};\nconst items = $input.all();\nconst newItems = [];\n\nfor (const item of items) {\n  const video = item.json;\n  if (!video.videoId || seenVideoIds[video.videoId]) continue;\n  seenVideoIds[video.videoId] = true;\n  newItems.push({ json: video });\n}\n\nstaticData.seenVideoIds = seenVideoIds;\nreturn newItems;"
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst processed = new Set(staticData.processedVideoIds ?? []);\nconst videos = $input.all().map((item) => item.json);\nconst next = videos.find((video) => video.videoId && !processed.has(video.videoId));\n\nreturn next ? [{ json: next }] : [];"
       },
-      "id": "filter-save-new-videos",
-      "name": "Filter and remember new videos",
+      "id": "pick-next-video",
+      "name": "Pick next unprocessed video",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
@@ -83,20 +62,77 @@
     },
     {
       "parameters": {
+        "method": "POST",
+        "url": "https://api.openshorts.app/api/process",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"url\": \"{{ $json.sourceUrl }}\",\n  \"acknowledged\": true,\n  \"layouts\": [\"auto\"],\n  \"output_format\": \"vertical\",\n  \"target_clips\": 4,\n  \"clip_min_seconds\": 15,\n  \"clip_max_seconds\": 60,\n  \"webhook_url\": \"PASTE_PRODUCTION_URL_FROM_CLIPS_READY_NODE\",\n  \"force_low_quality\": false\n}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "dispatch-processor",
+      "name": "Start OpenShorts clipping job",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        800,
+        -100
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "OpenShorts API key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const result = $json;\nif (result.needs_confirmation) {\n  throw new Error('OpenShorts requires confirmation to process this low-quality source. Review quality_check and resubmit with force_low_quality enabled if approved.');\n}\nif (!result.job_id) {\n  throw new Error(`OpenShorts did not return a queued job: ${JSON.stringify(result)}`);\n}\n\nconst staticData = $getWorkflowStaticData('global');\nconst processed = new Set(staticData.processedVideoIds ?? []);\nconst videoId = $('Pick next unprocessed video').first().json.videoId;\nprocessed.add(videoId);\nstaticData.processedVideoIds = [...processed];\n\nreturn [{ json: { videoId, job_id: result.job_id, status: result.status } }];"
+      },
+      "id": "mark-submitted",
+      "name": "Remember accepted job",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1020,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "openshorts-rajshamani-clips-ready-39a1d7ea-d28f-429c-9ea9-24539011fdf5",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "clips-ready-webhook",
+      "name": "OpenShorts clips ready",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -300,
+        280
+      ],
+      "webhookId": "39a1d7ea-d28f-429c-9ea9-24539011fdf5"
+    },
+    {
+      "parameters": {
         "conditions": {
           "options": {
             "caseSensitive": true,
-            "leftValue": "",
-            "typeValidation": "strict"
+            "typeValidation": "strict",
+            "version": 2
           },
           "conditions": [
             {
-              "id": "has-new-video",
-              "leftValue": "={{ $json.videoId }}",
-              "rightValue": "",
+              "id": "job-completed",
+              "leftValue": "={{ $json.body.event }}",
+              "rightValue": "job.completed",
               "operator": {
                 "type": "string",
-                "operation": "notEmpty"
+                "operation": "equals"
               }
             }
           ],
@@ -104,46 +140,61 @@
         },
         "options": {}
       },
-      "id": "if-new-video",
-      "name": "If new video",
+      "id": "if-job-completed",
+      "name": "Job completed?",
       "type": "n8n-nodes-base.if",
-      "typeVersion": 2,
+      "typeVersion": 2.2,
       "position": [
-        580,
-        0
+        -60,
+        280
       ]
     },
     {
       "parameters": {
-        "method": "POST",
-        "url": "https://REPLACE_WITH_PROCESSOR_HOST/api/shorts/process",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
+        "jsCode": "const body = $json.body ?? $json;\nif (!Array.isArray(body.clips) || body.clips.length === 0) {\n  throw new Error(`OpenShorts completed without clips for job ${body.job_id ?? '(unknown)'}`);\n}\n\nreturn body.clips.map((clip, index) => ({\n  json: {\n    job_id: body.job_id,\n    clip_index: clip.index ?? index,\n    title: clip.title ?? `Clip ${index + 1}`,\n    download_url: clip.download_url ?? clip.video_url,\n    video_url: clip.video_url ?? null,\n    start: clip.start ?? null,\n    end: clip.end ?? null,\n    review_status: 'pending',\n  }\n}));"
+      },
+      "id": "review-clips",
+      "name": "Clips ready for review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        180,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
             {
-              "name": "Authorization",
-              "value": "Bearer REPLACE_WITH_PROCESSOR_API_TOKEN"
+              "id": "failed-job-id",
+              "name": "job_id",
+              "value": "={{ $json.body.job_id }}",
+              "type": "string"
             },
             {
-              "name": "Content-Type",
-              "value": "application/json"
+              "id": "failed-job-error",
+              "name": "error",
+              "value": "={{ $json.body.error }}",
+              "type": "string"
+            },
+            {
+              "id": "failed-job-status",
+              "name": "status",
+              "value": "={{ $json.body.status }}",
+              "type": "string"
             }
           ]
         },
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ $json }}",
-        "options": {
-          "timeout": 300000
-        }
+        "options": {}
       },
-      "id": "dispatch-processor",
-      "name": "Dispatch AI clipping engine",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "id": "job-failed",
+      "name": "OpenShorts job failed",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
       "position": [
-        800,
-        -100
+        180,
+        380
       ]
     }
   ],
@@ -164,56 +215,73 @@
       "main": [
         [
           {
-            "node": "Parse RSS",
+            "node": "Normalize channel videos",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Parse RSS": {
+    "Normalize channel videos": {
       "main": [
         [
           {
-            "node": "Normalize latest videos",
+            "node": "Pick next unprocessed video",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Normalize latest videos": {
+    "Pick next unprocessed video": {
       "main": [
         [
           {
-            "node": "Filter and remember new videos",
+            "node": "Start OpenShorts clipping job",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Filter and remember new videos": {
+    "Start OpenShorts clipping job": {
       "main": [
         [
           {
-            "node": "If new video",
+            "node": "Remember accepted job",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "If new video": {
+    "OpenShorts clips ready": {
       "main": [
         [
           {
-            "node": "Dispatch AI clipping engine",
+            "node": "Job completed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Job completed?": {
+      "main": [
+        [
+          {
+            "node": "Clips ready for review",
             "type": "main",
             "index": 0
           }
         ],
-        []
+        [
+          {
+            "node": "OpenShorts job failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     }
   },
