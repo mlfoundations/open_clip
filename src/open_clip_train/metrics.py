@@ -50,7 +50,10 @@ def _feature_shape(features):
 def _cat_chunk(parts):
     if len(parts) == 1:
         return parts[0]
-    return torch.cat(parts, dim=0)
+    # Join on the source device before casting to the requested retrieval dtype.
+    # CPU bf16 autocast can reject fp16 inputs to cat.
+    with torch.autocast(device_type=parts[0].device.type, enabled=False):
+        return torch.cat(parts, dim=0)
 
 
 def _first_feature_tensor(features):
@@ -90,6 +93,12 @@ def _iter_feature_chunks(features, chunk_size):
 
     if part_size:
         yield chunk_start, chunk_start + part_size, _cat_chunk(parts)
+
+
+def _score_block(image, text, scale):
+    # Autocast can downcast the matmul even after both chunks were cast to retrieval_dtype.
+    with torch.autocast(device_type=image.device.type, enabled=False):
+        return scale * (image @ text.T)
 
 
 def _ranks_within_chunk(scores, targets):
@@ -150,7 +159,7 @@ def _paired_retrieval_ranks(
         assert image_start == text_start and image_end == text_end
         image = _to_device(image_chunk, device, retrieval_dtype)
         text = _to_device(text_chunk, device, retrieval_dtype)
-        scores = scale * (image @ text.T)
+        scores = _score_block(image, text, scale)
         rows = slice(image_start, image_end)
         targets[rows] = scores.diagonal()
         image_to_text_ranks[rows], text_to_image_ranks[rows] = _ranks_within_chunk(scores, targets[rows])
@@ -165,7 +174,7 @@ def _paired_retrieval_ranks(
                     continue
                 text = _to_device(text_chunk, device, retrieval_dtype)
                 text_rows = slice(text_start, text_end)
-                scores = scale * (image @ text.T)
+                scores = _score_block(image, text, scale)
                 # Disjoint chunks are ordered, so all ties favor the earlier chunk.
                 image_cmp, text_cmp = (torch.ge, torch.gt) if text_start < image_start else (torch.gt, torch.ge)
                 image_to_text_ranks[image_rows] += image_cmp(scores, targets[image_rows, None]).sum(dim=1)

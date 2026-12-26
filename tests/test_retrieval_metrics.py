@@ -121,6 +121,33 @@ def test_retrieval_metrics_cast_feature_chunks_to_fp32_by_default():
     _assert_metrics_close(actual, expected)
 
 
+def test_retrieval_metrics_join_fp16_feature_lists_under_cpu_autocast():
+    from open_clip_train.metrics import get_clip_metrics
+
+    image, text = _features()
+    chunks = [image[:2].half(), image[2:].half()]
+    expected = _full_matrix_metrics(image.half().float(), text, 1.0)
+
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        actual = get_clip_metrics(chunks, text, 1.0, retrieval_chunk_size=4)
+
+    _assert_metrics_close(actual, expected)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2])
+def test_retrieval_metrics_keep_fp32_scores_under_autocast(chunk_size):
+    from open_clip_train.metrics import get_clip_metrics
+
+    # The off-diagonal cosine is below 1 in fp32 but rounds to 1 in bfloat16.
+    features = F.normalize(torch.tensor([[1.0, 0.0], [1.0, 0.01]]), dim=-1)
+    expected = _full_matrix_metrics(features, features, 1.0)
+
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        actual = get_clip_metrics(features, features, 1.0, retrieval_chunk_size=chunk_size)
+
+    _assert_metrics_close(actual, expected)
+
+
 def test_chunked_metrics_match_full_matrix_tie_ranking():
     from open_clip_train.metrics import get_clip_metrics
 
