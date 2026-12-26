@@ -89,21 +89,19 @@ class ClipLoss(nn.Module):
         self.world_size = world_size
         self.contrastive_loss_compute_dtype = resolve_contrastive_loss_dtype(contrastive_loss_compute_dtype)
 
-        # cache state
-        self.prev_num_logits = 0
         self.labels = {}
 
     def get_ground_truth(self, device, num_logits) -> torch.Tensor:
-        # calculated ground-truth and cache if enabled
-        if self.prev_num_logits != num_logits or device not in self.labels:
-            labels = torch.arange(num_logits, device=device, dtype=torch.long)
-            if self.world_size > 1:
-                labels = labels + num_logits * self.rank
-            if self.cache_labels:
-                self.labels[device] = labels
-                self.prev_num_logits = num_logits
-        else:
-            labels = self.labels[device]
+        labels = self.labels.get(device) if self.cache_labels else None
+        if labels is not None and labels.numel() == num_logits:
+            return labels
+
+        labels = torch.arange(num_logits, device=device, dtype=torch.long)
+        if self.world_size > 1:
+            labels = labels + num_logits * self.rank
+        # Cross entropy must be able to save cached labels for backward after evaluation.
+        if self.cache_labels and not torch.is_inference_mode_enabled():
+            self.labels[device] = labels
         return labels
 
     def get_logits(self, image_features, text_features, logit_scale, logit_bias=None):

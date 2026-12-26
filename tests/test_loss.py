@@ -57,6 +57,30 @@ def test_all_gather_with_grad_falls_back_to_distributed_nn(monkeypatch):
     assert torch.equal(out, torch.cat([x, x + 1], dim=0))
 
 
+def test_clip_loss_cache_after_inference():
+    loss = loss_module.ClipLoss(cache_labels=True)
+    features = torch.eye(3)
+    scale = torch.tensor(1.)
+    with torch.inference_mode():
+        loss(features, features, scale)
+
+    images = features.clone().requires_grad_()
+    actual = loss(images, features, scale)
+    expected = loss_module.ClipLoss()(images, features, scale)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, images)[0], torch.autograd.grad(expected, images)[0])
+
+
+def test_clip_loss_cache_checks_batch_size_per_device():
+    loss = loss_module.ClipLoss(cache_labels=True)
+    cpu = torch.device("cpu")
+    loss.get_ground_truth(cpu, 2)
+    loss.get_ground_truth(torch.device("meta"), 3)
+    labels = loss.get_ground_truth(cpu, 3)
+    torch.testing.assert_close(labels, torch.arange(3))
+    assert loss.get_ground_truth(cpu, 3) is labels
+
+
 def test_contrastive_loss_compute_dtype_default_preserves_model_dtype():
     """Default model mode leaves native CE dtype untouched; float32 upcasts logits before CE."""
     generator = torch.Generator().manual_seed(7)
