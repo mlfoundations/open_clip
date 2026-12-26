@@ -239,6 +239,8 @@ def load_state_dict(
     # Check if safetensors or not and load weights accordingly
     if str(checkpoint_path).endswith(".safetensors"):
         from safetensors.torch import load_file
+        if isinstance(device, torch.device):
+            device = "mps" if device.type == "mps" and device.index == 0 else str(device)
         checkpoint = load_file(checkpoint_path, device=device)
     else:
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=weights_only)
