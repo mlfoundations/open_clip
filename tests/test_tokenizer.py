@@ -1,4 +1,6 @@
 import inspect
+import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -157,6 +159,28 @@ def test_mask_tokenize_single_string_input():
     assert out_rand.shape == (1, 10)
     out_simple = simple_mask_tokenize("hello world", 10, 0, 1, tok.encode)
     assert out_simple.shape == (1, 10)
+
+
+def test_syntax_mask_fetches_nltk_data(monkeypatch):
+    fetched = []
+
+    def word_tokenize(text):
+        # nltk >= 3.9 raises when these are missing
+        if not {"punkt_tab", "averaged_perceptron_tagger_eng"} <= set(fetched):
+            raise LookupError("Resource not found")
+        return text.split()
+
+    nltk = SimpleNamespace(
+        download=fetched.append,
+        tokenize=SimpleNamespace(word_tokenize=word_tokenize),
+        pos_tag=lambda words: [(word, "NN" if word in ("photo", "dog") else "DT") for word in words],
+    )
+    monkeypatch.setitem(sys.modules, "nltk", nltk)
+    monkeypatch.setattr("open_clip.tokenizer._nltk_init", False)
+
+    tokenizer = SimpleTokenizer(context_length=4, reduction_mask="syntax")
+    tokens = tokenizer("a photo of the dog")
+    assert tokenizer.decode(tokens[0], skip_special_tokens=True).strip() == "photo dog"
 
 
 def test_get_tokenizer_accepts_slash_model_names():

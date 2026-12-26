@@ -566,6 +566,9 @@ def syntax_mask_tokenize(
         # run them for the first time
         nltk.download('punkt')
         nltk.download('averaged_perceptron_tagger')
+        # names used by nltk >= 3.9
+        nltk.download('punkt_tab')
+        nltk.download('averaged_perceptron_tagger_eng')
         _nltk_init = True
 
     def get_order(x):
