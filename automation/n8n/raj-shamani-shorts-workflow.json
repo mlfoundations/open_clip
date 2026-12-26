@@ -1,0 +1,241 @@
+{
+  "name": "Raj Shamani - Auto Shorts Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Check every 30 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -520,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCshPyRiu9XTQb2gEagNt-3A",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "fetch-rss",
+      "name": "Fetch channel RSS",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -300,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "xmlToJson",
+        "options": {}
+      },
+      "id": "parse-rss",
+      "name": "Parse RSS",
+      "type": "n8n-nodes-base.xml",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const feed = $json.feed ?? $json;\nconst entries = Array.isArray(feed.entry) ? feed.entry : (feed.entry ? [feed.entry] : []);\n\nreturn entries.map((entry) => {\n  const videoId = entry['yt:videoId'] ?? String(entry.id ?? '').split(':').pop();\n  const title = entry.title ?? '';\n  const publishedAt = entry.published ?? entry.updated ?? null;\n\n  return {\n    json: {\n      sourceChannel: '@rajshamani',\n      sourceChannelId: 'UCshPyRiu9XTQb2gEagNt-3A',\n      videoId,\n      title,\n      publishedAt,\n      sourceUrl: `https://www.youtube.com/watch?v=${videoId}`,\n      requestedFormat: '9:16',\n      requestedLanguages: ['en', 'hi'],\n      targetHookTitle: true,\n      publishMode: 'review',\n    }\n  };\n});"
+      },
+      "id": "normalize-videos",
+      "name": "Normalize latest videos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        140,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst seenVideoIds = staticData.seenVideoIds ?? {};\nconst items = $input.all();\nconst newItems = [];\n\nfor (const item of items) {\n  const video = item.json;\n  if (!video.videoId || seenVideoIds[video.videoId]) continue;\n  seenVideoIds[video.videoId] = true;\n  newItems.push({ json: video });\n}\n\nstaticData.seenVideoIds = seenVideoIds;\nreturn newItems;"
+      },
+      "id": "filter-save-new-videos",
+      "name": "Filter and remember new videos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-new-video",
+              "leftValue": "={{ $json.videoId }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-new-video",
+      "name": "If new video",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        580,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://REPLACE_WITH_PROCESSOR_HOST/api/shorts/process",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer REPLACE_WITH_PROCESSOR_API_TOKEN"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "dispatch-processor",
+      "name": "Dispatch AI clipping engine",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        800,
+        -100
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Check every 30 minutes": {
+      "main": [
+        [
+          {
+            "node": "Fetch channel RSS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch channel RSS": {
+      "main": [
+        [
+          {
+            "node": "Parse RSS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse RSS": {
+      "main": [
+        [
+          {
+            "node": "Normalize latest videos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize latest videos": {
+      "main": [
+        [
+          {
+            "node": "Filter and remember new videos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter and remember new videos": {
+      "main": [
+        [
+          {
+            "node": "If new video",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If new video": {
+      "main": [
+        [
+          {
+            "node": "Dispatch AI clipping engine",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "6a2fcf4d-aed3-4ec9-b72e-dc5f3f2a2e6",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "youtube"
+    },
+    {
+      "name": "shorts"
+    },
+    {
+      "name": "rajshamani"
+    }
+  ]
+}
