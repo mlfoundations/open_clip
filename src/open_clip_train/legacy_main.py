@@ -33,7 +33,8 @@ from open_clip_train.logger import setup_logging
 from open_clip_train.params import parse_args, apply_model_traits
 from open_clip_train.utils import random_seed
 from open_clip_train.file_utils import (
-    copy_codebase, get_latest_checkpoint as _get_latest_checkpoint, pt_load, start_sync_process, remote_sync,
+    copy_codebase, get_latest_checkpoint as _get_latest_checkpoint, join_remote_path, pt_load, remote_sync,
+    start_sync_process,
 )
 from open_clip_train.scheduler import cosine_lr, const_lr, const_lr_cooldown
 from open_clip_train.legacy_train import train_one_epoch, evaluate
@@ -83,6 +84,7 @@ def main(args):
 
     resume_latest = args.resume == 'latest'
     log_base_path = os.path.join(args.logs, args.name)
+    remote_base_path = join_remote_path(args.remote_sync, args.name) if args.remote_sync is not None else None
     args.log_path = None
     if is_master(args, local=args.log_local):
         os.makedirs(log_base_path, exist_ok=True)
@@ -114,8 +116,8 @@ def main(args):
         resume_from = None
         checkpoint_path = args.checkpoint_path
         # If using remote_sync, need to check the remote instead of the local checkpoints folder.
-        if args.remote_sync is not None:
-            checkpoint_path = os.path.join(args.remote_sync, args.name, "checkpoints")
+        if remote_base_path is not None:
+            checkpoint_path = join_remote_path(remote_base_path, "checkpoints")
             if args.save_most_recent:
                 print('Error. Cannot use save-most-recent with remote_sync and resume latest.')
                 return -1
@@ -134,7 +136,7 @@ def main(args):
                     resume_from = None
             else:
                 # otherwise, list checkpoint dir contents and pick the newest checkpoint
-                resume_from = get_latest_checkpoint(checkpoint_path, remote=args.remote_sync is not None)
+                resume_from = get_latest_checkpoint(checkpoint_path, remote=remote_base_path is not None)
             if resume_from:
                 logging.info(f'Found latest resume checkpoint at {resume_from}.')
             else:
@@ -149,13 +151,9 @@ def main(args):
 
     # start the sync proces if remote-sync is not None
     remote_sync_process = None
-    if is_master(args) and args.remote_sync is not None:
+    if is_master(args) and remote_base_path is not None:
         # first make sure it works
-        result = remote_sync(
-            os.path.join(args.logs, args.name),
-            os.path.join(args.remote_sync, args.name),
-            args.remote_sync_protocol
-        )
+        result = remote_sync(log_base_path, remote_base_path, args.remote_sync_protocol)
         if result:
             logging.info('remote sync successful.')
         else:
@@ -163,10 +161,7 @@ def main(args):
             return -1
         # if all looks good, start a process to do this every args.remote_sync_frequency seconds
         remote_sync_process = start_sync_process(
-            args.remote_sync_frequency,
-            os.path.join(args.logs, args.name),
-            os.path.join(args.remote_sync, args.name),
-            args.remote_sync_protocol
+            args.remote_sync_frequency, log_base_path, remote_base_path, args.remote_sync_protocol
         )
         remote_sync_process.start()
 
@@ -540,11 +535,7 @@ def main(args):
     if remote_sync_process is not None:
         logging.info('Final remote sync.')
         remote_sync_process.terminate()
-        result = remote_sync(
-            os.path.join(args.logs, args.name),
-            os.path.join(args.remote_sync, args.name),
-            args.remote_sync_protocol
-        )
+        result = remote_sync(log_base_path, remote_base_path, args.remote_sync_protocol)
         if result:
             logging.info('Final remote sync successful.')
         else:
