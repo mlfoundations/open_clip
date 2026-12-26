@@ -7,7 +7,6 @@ from functools import partial
 from typing import Any, Callable, Optional
 
 import torch
-import torch.nn.functional as F
 from torch.nn.parallel.distributed import DistributedDataParallel
 
 try:
@@ -24,7 +23,7 @@ from open_clip import get_input_dtype
 from open_clip.task import get_model_from_task
 from open_clip_train.distributed import is_master
 from open_clip_train.eval_utils import (
-    iter_eval_batches, log_eval_metrics, maybe_compute_generative_loss, text_valid_mask,
+    contrastive_eval_loss, iter_eval_batches, log_eval_metrics, maybe_compute_generative_loss, text_valid_mask,
 )
 from open_clip_train.metrics import DEFAULT_RETRIEVAL_CHUNK_SIZE
 from open_clip_train.metrics import get_clip_metrics
@@ -560,12 +559,7 @@ def evaluate(task, data, epoch, args, tb_writer=None, tokenizer=None):
                         all_primary_features.append(primary_features.cpu())
                         all_text_features.append(text_features.cpu())
                         logits_per_primary = logit_scale * primary_features @ text_features.t()
-                        logits_per_text = logits_per_primary.t()
-                        labels = torch.arange(batch_size, device=device).long()
-                        total_loss = (
-                            F.cross_entropy(logits_per_primary, labels) +
-                            F.cross_entropy(logits_per_text, labels)
-                        ) / 2
+                        total_loss = contrastive_eval_loss(logits_per_primary)
                         cumulative_loss += total_loss * batch_size
                         if "logits" in model_out and batch.get("text") is not None:
                             # Count before launching caption CE so .item() does not wait for it.

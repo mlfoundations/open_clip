@@ -3,7 +3,6 @@ import math
 import time
 
 import torch
-import torch.nn.functional as F
 
 try:
     import wandb
@@ -282,14 +281,8 @@ def evaluate(model, data, epoch, args, tb_writer=None, tokenizer=None):
                     all_text_features.append(text_features.cpu())
                     logit_scale = logit_scale.mean()
                     logits_per_image = logit_scale * image_features @ text_features.t()
-                    logits_per_text = logits_per_image.t()
-
                     batch_size = images.shape[0]
-                    labels = torch.arange(batch_size, device=device).long()
-                    total_loss = (
-                        F.cross_entropy(logits_per_image, labels) +
-                        F.cross_entropy(logits_per_text, labels)
-                    ) / 2
+                    total_loss = eval_utils.contrastive_eval_loss(logits_per_image)
 
                     if "logits" in model_out:
                         # Count before launching caption CE so .item() does not wait for it.
