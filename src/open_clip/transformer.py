@@ -1999,7 +1999,15 @@ class TextTransformer(nn.Module):
             else:
                 attn_mask = add_mask
 
-        x = x + self.positional_embedding[:seq_len].to(cast_dtype)
+        if self.cls_emb is not None and seq_len < self.positional_embedding.shape[0]:
+            # Reserve the last positional slot for the appended CLS token on shorter sequences.
+            pos_embed = torch.cat(
+                [self.positional_embedding[:seq_len - 1], self.positional_embedding[-1:]],
+                dim=0,
+            )
+        else:
+            pos_embed = self.positional_embedding[:seq_len]
+        x = x + pos_embed.to(cast_dtype)
         return x, attn_mask
 
     def forward_intermediates(

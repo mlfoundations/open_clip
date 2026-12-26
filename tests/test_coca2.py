@@ -13,6 +13,7 @@ from open_clip.transformer import (
     ModernTextTransformer,
     MultimodalDecoder,
     MultimodalTransformer,
+    TextTransformer,
 )
 
 TINY_KW = dict(
@@ -191,6 +192,347 @@ def test_coca_checkpoint_resize_preserves_cls_position(tmp_path, context_length)
     resized = model.text.positional_embedding
     assert torch.equal(resized[-1], pos[-1])
     assert torch.count_nonzero(resized[:-1]) == 0
+
+
+def _tiny_cls_text_transformer(seed=0, **overrides):
+    cfg = dict(
+        context_length=16,
+        vocab_size=64,
+        width=32,
+        heads=2,
+        layers=2,
+        output_dim=32,
+        embed_cls=True,
+        correct_cls_mask=True,
+        pad_id=0,
+    )
+    cfg.update(overrides)
+    torch.manual_seed(seed)
+    return TextTransformer(**cfg)
+
+
+@pytest.mark.parametrize('output_tokens', [False, True])
+@pytest.mark.parametrize(
+    'no_causal_mask', [False, True], ids=['causal', 'bidirectional']
+)
+@pytest.mark.parametrize('short_len', [1, 5, 15])
+def test_text_transformer_cls_short_seq_padding_invariant(
+    output_tokens, no_causal_mask, short_len
+):
+    model = _tiny_cls_text_transformer(
+        output_tokens=output_tokens,
+        no_causal_mask=no_causal_mask,
+    ).eval()
+    torch.manual_seed(1)
+    short_text = torch.randint(1, 60, (2, short_len))
+    padded_text = torch.zeros((2, 16), dtype=short_text.dtype)
+    padded_text[:, :short_len] = short_text
+
+    with torch.no_grad():
+        short_out = model(short_text)
+        padded_out = model(padded_text)
+
+    if output_tokens:
+        short_pooled, short_tokens = short_out
+        padded_pooled, padded_tokens = padded_out
+        torch.testing.assert_close(
+            short_pooled, padded_pooled, atol=1e-5, rtol=1e-5
+        )
+        torch.testing.assert_close(
+            short_tokens, padded_tokens[:, :short_len], atol=1e-5, rtol=1e-5
+        )
+    else:
+        torch.testing.assert_close(short_out, padded_out, atol=1e-5, rtol=1e-5)
+
+
+def test_text_transformer_cls_short_seq_explicit_attention_mask():
+    short_text = torch.tensor([[5, 0, 12, 0, 7, 3], [8, 0, 4, 9, 0, 0]])
+    short_mask = torch.tensor(
+        [[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]], dtype=torch.bool
+    )
+    padded_text = torch.zeros((2, 16), dtype=short_text.dtype)
+    padded_text[:, :6] = short_text
+    padded_mask = torch.zeros((2, 16), dtype=torch.bool)
+    padded_mask[:, :6] = short_mask
+
+    for no_causal_mask in (False, True):
+        model = _tiny_cls_text_transformer(
+            output_tokens=True, no_causal_mask=no_causal_mask
+        ).eval()
+        with torch.no_grad():
+            short_pooled, short_tokens = model(
+                short_text, attention_mask=short_mask
+            )
+            padded_pooled, padded_tokens = model(
+                padded_text, attention_mask=padded_mask
+            )
+            fallback_pooled, _ = model(short_text)
+
+        torch.testing.assert_close(
+            short_pooled, padded_pooled, atol=1e-5, rtol=1e-5
+        )
+        torch.testing.assert_close(
+            short_tokens, padded_tokens[:, :6], atol=1e-5, rtol=1e-5
+        )
+        assert not torch.allclose(short_pooled, fallback_pooled)
+
+
+@pytest.mark.parametrize('short_len', [1, 5, 15])
+def test_text_transformer_cls_short_seq_pos_embed_grads(short_len):
+    model = _tiny_cls_text_transformer()
+    model.train()
+    torch.manual_seed(1)
+    text = torch.randint(1, 60, (2, short_len))
+    model(text).sum().backward()
+
+    grad = model.positional_embedding.grad
+    assert grad is not None
+    assert (grad[:short_len].abs().sum(dim=-1) > 0).all()
+    assert grad[-1].abs().sum() > 0
+    assert torch.count_nonzero(grad[short_len:-1]) == 0
+
+
+def test_text_transformer_cls_embeds_dtypes_fixed_length_and_non_cls():
+    from open_clip.layers import LayerNormFp32
+    from open_clip.model import convert_weights_to_lp
+
+    short_text = torch.tensor([[1, 5, 12, 3, 63], [2, 9, 4, 15, 63]])
+    padded_text = torch.zeros((2, 16), dtype=short_text.dtype)
+    padded_text[:, :5] = short_text
+
+    # Exact _embeds bit-for-bit across fp32, bf16, and fp16 on CPU
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
+        extra = {'norm_layer': LayerNormFp32} if dtype != torch.float32 else {}
+        model = _tiny_cls_text_transformer(**extra).eval()
+        if dtype != torch.float32:
+            convert_weights_to_lp(model, dtype=dtype)
+        with torch.no_grad():
+            x_short, mask_short = model._embeds(short_text)
+            x_padded, _ = model._embeds(padded_text)
+            expected_tokens = (
+                model.token_embedding(short_text).to(dtype)
+                + model.positional_embedding[:5].to(dtype)
+            )
+            cls_tok = (
+                model.cls_emb.to(dtype)
+                .view(1, 1, -1)
+                .expand(short_text.size(0), -1, -1)
+            )
+            expected_cls = cls_tok + model.positional_embedding[-1:].to(dtype)
+            expected_x = torch.cat([expected_tokens, expected_cls], dim=1)
+            pooled_short = model(short_text)
+        assert x_short.dtype == dtype
+        assert mask_short.dtype == dtype
+        assert torch.equal(x_short, expected_x)
+        assert torch.equal(x_short[:, :5], x_padded[:, :5])
+        assert torch.equal(x_short[:, -1], x_padded[:, -1])
+        assert pooled_short.dtype == dtype
+        assert torch.isfinite(pooled_short.float()).all()
+
+    # Fixed-length L == 16 parity for both correct_cls_mask=False and True
+    torch.manual_seed(2)
+    full_text = torch.randint(1, 60, (2, 16))
+    full_outputs = []
+    for correct_cls_mask in (False, True):
+        model = _tiny_cls_text_transformer(
+            correct_cls_mask=correct_cls_mask
+        ).eval()
+        with torch.no_grad():
+            x_full, _ = model._embeds(full_text)
+            cls_tok = model.cls_emb.view(1, 1, -1).expand(
+                full_text.size(0), -1, -1
+            )
+            expected_full = (
+                torch.cat([model.token_embedding(full_text), cls_tok], dim=1)
+                + model.positional_embedding
+            )
+            full_outputs.append(model(full_text))
+        assert torch.equal(x_full, expected_full)
+    assert torch.equal(full_outputs[0], full_outputs[1])
+
+    # Non-CLS (embed_cls=False) short vs padded parity and zero grad[-1]
+    non_cls = _tiny_cls_text_transformer(embed_cls=False, output_tokens=True)
+    non_cls.eval()
+    with torch.no_grad():
+        x_non_cls, _ = non_cls._embeds(short_text)
+        expected_non_cls = (
+            non_cls.token_embedding(short_text)
+            + non_cls.positional_embedding[:5]
+        )
+        short_pooled, short_tokens = non_cls(short_text)
+        padded_pooled, padded_tokens = non_cls(padded_text)
+    assert torch.equal(x_non_cls, expected_non_cls)
+    torch.testing.assert_close(short_pooled, padded_pooled, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        short_tokens, padded_tokens[:, :5], atol=1e-5, rtol=1e-5
+    )
+
+    non_cls.train()
+    non_cls_pooled, _ = non_cls(short_text)
+    non_cls_pooled.sum().backward()
+    non_cls_grad = non_cls.positional_embedding.grad
+    assert non_cls_grad is not None
+    assert (non_cls_grad[:5].abs().sum(dim=-1) > 0).all()
+    assert torch.count_nonzero(non_cls_grad[5:]) == 0
+    assert torch.count_nonzero(non_cls_grad[-1]) == 0
+
+    # Overlong L == 17 raises RuntimeError for both causal and bidirectional
+    overlong = torch.randint(1, 60, (2, 17))
+    for no_causal_mask in (False, True):
+        model = _tiny_cls_text_transformer(
+            no_causal_mask=no_causal_mask
+        ).eval()
+        with pytest.raises(RuntimeError):
+            model(overlong)
+
+
+@pytest.mark.parametrize('normalize_intermediates', [False, True])
+def test_text_transformer_cls_short_seq_forward_intermediates(
+    normalize_intermediates,
+):
+    torch.manual_seed(1)
+    short_text = torch.randint(1, 60, (2, 5))
+    padded_text = torch.zeros((2, 16), dtype=short_text.dtype)
+    padded_text[:, :5] = short_text
+
+    for no_causal_mask in (False, True):
+        model = _tiny_cls_text_transformer(
+            no_causal_mask=no_causal_mask
+        ).eval()
+        with torch.no_grad():
+            short_out = model.forward_intermediates(
+                short_text,
+                normalize_intermediates=normalize_intermediates,
+                output_extra_tokens=True,
+            )
+            padded_out = model.forward_intermediates(
+                padded_text,
+                normalize_intermediates=normalize_intermediates,
+                output_extra_tokens=True,
+            )
+
+        torch.testing.assert_close(
+            short_out['text_features'],
+            padded_out['text_features'],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        assert (
+            len(short_out['text_intermediates'])
+            == len(padded_out['text_intermediates'])
+            == 2
+        )
+        for s_inter, p_inter in zip(
+            short_out['text_intermediates'], padded_out['text_intermediates']
+        ):
+            torch.testing.assert_close(
+                s_inter, p_inter[:, :5], atol=1e-5, rtol=1e-5
+            )
+        assert (
+            len(short_out['text_intermediates_suffix'])
+            == len(padded_out['text_intermediates_suffix'])
+            == 2
+        )
+        for s_cls, p_cls in zip(
+            short_out['text_intermediates_suffix'],
+            padded_out['text_intermediates_suffix'],
+        ):
+            torch.testing.assert_close(s_cls, p_cls, atol=1e-5, rtol=1e-5)
+
+
+def test_coca_cls_short_seq_padding_invariant_and_grads():
+    model = _tiny_coca(
+        attentional_pool='cascade', correct_cls_mask=True, seed=0
+    ).eval()
+    torch.manual_seed(1)
+    image = torch.randn(2, 3, 64, 64)
+    short_len = 5
+    short_text = torch.randint(1, 60, (2, short_len))
+    padded_text = torch.zeros((2, 16), dtype=short_text.dtype)
+    padded_text[:, :short_len] = short_text
+
+    with torch.no_grad():
+        short_feat = model.encode_text(short_text)
+        padded_feat = model.encode_text(padded_text)
+        torch.testing.assert_close(short_feat, padded_feat, atol=1e-5, rtol=1e-5)
+
+        short_out = model(image, short_text)
+        padded_out = model(image, padded_text)
+        torch.testing.assert_close(
+            short_out['text_features'],
+            padded_out['text_features'],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            short_out['logits'],
+            padded_out['logits'][:, :short_len],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+        short_inter = model.forward_intermediates(
+            text=short_text, text_output_extra_tokens=True
+        )
+        padded_inter = model.forward_intermediates(
+            text=padded_text, text_output_extra_tokens=True
+        )
+        torch.testing.assert_close(
+            short_inter['text_features'],
+            padded_inter['text_features'],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        for s_inter, p_inter in zip(
+            short_inter['text_intermediates'], padded_inter['text_intermediates']
+        ):
+            torch.testing.assert_close(
+                s_inter, p_inter[:, :short_len], atol=1e-5, rtol=1e-5
+            )
+        for s_cls, p_cls in zip(
+            short_inter['text_intermediates_suffix'],
+            padded_inter['text_intermediates_suffix'],
+        ):
+            torch.testing.assert_close(s_cls, p_cls, atol=1e-5, rtol=1e-5)
+
+    model.train()
+    out = model(image, short_text)
+    (out['text_features'].sum() + out['logits'].sum()).backward()
+    grad = model.text.positional_embedding.grad
+    assert grad is not None
+    assert (grad[:short_len].abs().sum(dim=-1) > 0).all()
+    assert grad[-1].abs().sum() > 0
+    assert torch.count_nonzero(grad[short_len:-1]) == 0
+
+
+@pytest.mark.parametrize('correct_cls_mask', [False, True])
+def test_classic_coca_generate_short_seq_unaffected_by_cls_pos(
+    correct_cls_mask,
+):
+    transformers = pytest.importorskip('transformers')
+    model = _tiny_coca(
+        attentional_pool='cascade',
+        correct_cls_mask=correct_cls_mask,
+        bos_id=1,
+        eos_id=2,
+        seed=0,
+    ).eval()
+    torch.manual_seed(1)
+    image = torch.randn(2, 3, 64, 64)
+    prompt = torch.tensor([[1, 5, 8], [1, 9, 4]])
+    gen_cfg = transformers.GenerationConfig(
+        max_length=8, min_length=4, do_sample=False
+    )
+
+    with torch.no_grad():
+        tokens_before = model._encode_text(prompt)[1]
+        gen_before = model.generate(image, text=prompt, generation_config=gen_cfg)
+        model.text.positional_embedding[-1] += 100.0
+        tokens_after = model._encode_text(prompt)[1]
+        gen_after = model.generate(image, text=prompt, generation_config=gen_cfg)
+
+    assert torch.equal(tokens_before, tokens_after)
+    assert torch.equal(gen_before, gen_after)
 
 
 def test_multimodal_transformer_calls_init_parameters_from_constructor(monkeypatch):
