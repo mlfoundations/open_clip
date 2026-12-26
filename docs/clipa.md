@@ -70,6 +70,7 @@ If you still want to apply `syntax mask` on other languages, try finding the rig
 * some modules of NLTK like `punkt` or `averaged_perceptron_tagger` need to be downloaded first before using NLTK.
 We have included the downloading code in `tokenizer.py`, but this might cause trouble in certain cases.
 You may want to manually download those modules first, by `nltk.download('punkt')` and `nltk.download('averaged_perceptron_tagger')`,
+(`nltk.download('punkt_tab')` and `nltk.download('averaged_perceptron_tagger_eng')` for NLTK 3.9 and newer),
 and then setup the environmental variable before running the script `export NLTK_DATA=cache`. 
 Note that this is a one-time effort. Remember to comment out those `nltk.download` lines in `tokenizer.py` afterwards.
 
