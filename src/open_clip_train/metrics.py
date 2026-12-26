@@ -27,12 +27,12 @@ def _to_device(tensor, device, dtype):
     return tensor.to(device=device, dtype=dtype, non_blocking=True)
 
 
-def _feature_shape(features):
+def _prepare_features(features):
+    """Validate the shape and retain nonempty batches for repeated ranking passes."""
     if isinstance(features, torch.Tensor):
-        if features.ndim != 2:
-            raise ValueError("Retrieval metrics expect 2D feature tensors.")
-        return features.shape
+        features = (features,)
 
+    batches = []
     num_items = 0
     feature_dim = None
     for feature in features:
@@ -42,9 +42,11 @@ def _feature_shape(features):
             feature_dim = feature.shape[1]
         elif feature.shape[1] != feature_dim:
             raise ValueError("Retrieval feature tensors must have a consistent feature dimension.")
-        num_items += feature.shape[0]
+        if feature.shape[0]:
+            batches.append(feature)
+            num_items += feature.shape[0]
 
-    return (num_items, 0 if feature_dim is None else feature_dim)
+    return batches, (num_items, feature_dim or 0)
 
 
 def _cat_chunk(parts):
@@ -53,40 +55,22 @@ def _cat_chunk(parts):
     return torch.cat(parts, dim=0)
 
 
-def _first_feature_tensor(features):
-    if isinstance(features, torch.Tensor):
-        return features
-    for feature in features:
-        if feature.shape[0] > 0:
-            return feature
-    return None
-
-
 def _iter_feature_chunks(features, chunk_size):
-    if isinstance(features, torch.Tensor):
-        for start in range(0, features.shape[0], chunk_size):
-            end = min(start + chunk_size, features.shape[0])
-            yield start, end, features[start:end]
-        return
-
     parts = []
     part_size = 0
     chunk_start = 0
-    global_offset = 0
     for feature in features:
         feature_offset = 0
         while feature_offset < feature.shape[0]:
-            if part_size == 0:
-                chunk_start = global_offset + feature_offset
             take = min(feature.shape[0] - feature_offset, chunk_size - part_size)
             parts.append(feature[feature_offset:feature_offset + take])
             part_size += take
             feature_offset += take
             if part_size == chunk_size:
                 yield chunk_start, chunk_start + part_size, _cat_chunk(parts)
+                chunk_start += part_size
                 parts = []
                 part_size = 0
-        global_offset += feature.shape[0]
 
     if part_size:
         yield chunk_start, chunk_start + part_size, _cat_chunk(parts)
@@ -110,8 +94,8 @@ def _paired_retrieval_ranks(
         device=None,
         retrieval_dtype=torch.float32,
 ):
-    image_shape = _feature_shape(image_features)
-    text_shape = _feature_shape(text_features)
+    image_features, image_shape = _prepare_features(image_features)
+    text_features, text_shape = _prepare_features(text_features)
     if image_shape != text_shape:
         raise ValueError(
             "Paired retrieval metrics require image and text features with matching shape."
@@ -122,8 +106,7 @@ def _paired_retrieval_ranks(
         empty = np.array([], dtype=np.int64)
         return empty, empty
 
-    first_feature = _first_feature_tensor(image_features)
-    assert first_feature is not None
+    first_feature = image_features[0]
     if device is None:
         device = first_feature.device
     else:
