@@ -79,7 +79,8 @@ def test_default_chunked_clip_metrics_match_full_matrix_metrics():
     _assert_metrics_close(actual, expected)
 
 
-def test_feature_list_chunked_metrics_match_full_matrix_metrics():
+@pytest.mark.parametrize("image_input,text_input", [(list, list), (iter, list), (list, iter), (iter, iter)])
+def test_feature_chunked_metrics_match_full_matrix_metrics(image_input, text_input):
     from open_clip_train.metrics import get_clip_metrics
 
     image_features, text_features = _features(num_items=19, dim=8)
@@ -88,8 +89,8 @@ def test_feature_list_chunked_metrics_match_full_matrix_metrics():
     text_chunks = [text_features[:5], text_features[5:11], text_features[11:]]
 
     actual = get_clip_metrics(
-        image_features=image_chunks,
-        text_features=text_chunks,
+        image_features=image_input(image_chunks),
+        text_features=text_input(text_chunks),
         logit_scale=logit_scale,
         retrieval_chunk_size=4,
     )
