@@ -369,6 +369,14 @@ def test_modern_coca_task_and_grads():
     assert model.visual.attn_pool_contrastive.query.grad is not None
 
 
+def test_multimodal_wrapper_can_generate():
+    pytest.importorskip('transformers')
+    from open_clip.generation import MultimodalGenerationWrapper
+
+    assert MultimodalGenerationWrapper.can_generate()
+    assert not MultimodalGenerationWrapper._supports_cache_class
+
+
 def test_modern_coca_generate():
     pytest.importorskip('transformers')
     model = _tiny_modern_coca().eval()
