@@ -679,9 +679,13 @@ def create_model(
                 if hasattr(model, 'visual'):
                     # Load into the visual tower, use strict=False for flexibility
                     incompatible_keys = model.visual.load_state_dict(image_state_dict, strict=False)
-                    _logger.info(
-                        f"Loaded image tower weights from {pretrained_image_path}. Incompatible keys: {incompatible_keys}")
-                    pretrained_image_loaded = True # Mark specific image weights as loaded
+                    if len(incompatible_keys.unexpected_keys) < len(image_state_dict):
+                        _logger.info(
+                            f"Loaded image tower weights from {pretrained_image_path}. Incompatible keys: {incompatible_keys}")
+                        pretrained_image_loaded = True # Mark specific image weights as loaded
+                    else:
+                        _logger.warning(
+                            f"No keys in {pretrained_image_path} match the image tower, no image tower weights loaded.")
                 else:
                     # Model structure doesn't match expectation
                     _logger.warning(
@@ -709,8 +713,12 @@ def create_model(
                 if text_module is not None:
                     # Load into the text tower, use strict=False for flexibility
                     incompatible_keys = text_module.load_state_dict(text_state_dict, strict=False)
-                    _logger.info(f"Loaded text tower weights from {pretrained_text_path}. Incompatible keys: {incompatible_keys}")
-                    pretrained_text_loaded = True # Mark specific text weights as loaded
+                    if len(incompatible_keys.unexpected_keys) < len(text_state_dict):
+                        _logger.info(f"Loaded text tower weights from {pretrained_text_path}. Incompatible keys: {incompatible_keys}")
+                        pretrained_text_loaded = True # Mark specific text weights as loaded
+                    else:
+                        _logger.warning(
+                            f"No keys in {pretrained_text_path} match the text tower, no text tower weights loaded.")
                 else:
                     # Model structure doesn't match expectation
                     _logger.warning(f"Model does not have a standard 'text' attribute, cannot load text tower weights from {pretrained_text_path}")

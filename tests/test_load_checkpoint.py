@@ -131,3 +131,28 @@ def test_load_checkpoint_resizes_modified_resnet_attnpool(tmp_path, target_size)
     assert pos_embed.shape == ((h // 32) * (w // 32) + 1, old_pos_embed.shape[1])
     assert torch.equal(pos_embed[0], old_pos_embed[0])
     assert model.encode_image(torch.randn(1, 3, h, w)).shape == (1, 16)
+
+
+@pytest.mark.parametrize('tower', ['image', 'text'])
+def test_create_model_warns_when_no_tower_keys_match(tmp_path, caplog, tower):
+    cfg = dict(
+        embed_dim=16,
+        vision_cfg=dict(image_size=32, patch_size=8, width=32, layers=1, head_width=16),
+        text_cfg=dict(context_length=8, vocab_size=64, width=32, heads=2, layers=1),
+    )
+    model = open_clip.create_model('ViT-B-32', force_custom_text=True, **cfg)
+    tower_sd = (model.visual if tower == 'image' else model.text).state_dict()
+    path_arg = f'pretrained_{tower}_path'
+
+    matching = tmp_path / 'matching.pt'
+    torch.save(tower_sd, matching)
+    open_clip.create_model('ViT-B-32', force_custom_text=True, **{path_arg: str(matching)}, **cfg)
+    assert 'initialized partially' in caplog.text
+    assert 'No keys in' not in caplog.text
+
+    caplog.clear()
+    mismatched = tmp_path / 'mismatched.pt'
+    torch.save({f'model.{k}': v for k, v in tower_sd.items()}, mismatched)
+    open_clip.create_model('ViT-B-32', force_custom_text=True, **{path_arg: str(mismatched)}, **cfg)
+    assert f'No keys in {mismatched} match the {tower} tower' in caplog.text
+    assert 'Model initialized randomly' in caplog.text
