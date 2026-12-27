@@ -120,20 +120,29 @@ def test_coca2_naflex_padding_invariance(pool):
 
 @pytest.mark.parametrize('pool', ['cascade', 'parallel'])
 def test_coca2_naflex_lock_image_tower(pool):
-    """With a timm tower the poolers live on the model: they lock with the image tower, as its top group."""
+    """Locking and optimizer groups match the native image head even with model-level poolers."""
+    from open_clip_train.optim import layer_decay_param_groups
+
     model = _tiny_model(pool)
     trainable = lambda: {n for n, p in model.named_parameters() if p.requires_grad}
     everything = trainable()
-    poolers = {n for n in everything if n.startswith(('pool_norm.', 'attn_pool.', 'attn_pool_contrastive.'))}
-    image = poolers | {n for n in everything if n.startswith('visual.')}
-    assert poolers
+    poolers = {n for n in everything if n.startswith(('attn_pool.', 'attn_pool_contrastive.'))}
+    image = poolers | {n for n in everything if n.startswith(('visual.', 'pool_norm.'))}
 
     model.lock_image_tower()
     assert trainable() == everything - image
     model.lock_image_tower(unlocked_groups=1)
     assert trainable() & image == poolers
     model.lock_image_tower(unlocked_groups=2)
-    assert poolers < trainable() & image < image
+    assert model.pool_norm.weight.requires_grad
+    assert poolers < (trainable() & image) < image
+
+    groups = layer_decay_param_groups(model, 0., image_lr_scale=0.25, image_layer_decay=0.5)
+    scales = {id(p): g['lr_scale'] for g in groups for p in g['params']}
+    assert scales[id(model.attn_pool.query)] == scales[id(model.attn_pool_contrastive.query)] == 0.25
+    assert scales[id(model.pool_norm.weight)] == scales[id(model.visual.trunk.blocks[-1].norm1.weight)] == 0.125
+    assert scales[id(model.logit_scale)] == 1.
+
     model.lock_image_tower()
     assert trainable() == everything - image
 
