@@ -100,6 +100,15 @@ def test_save_config_for_hf_writes_image_preprocess_cfg(tmp_path):
     }
 
 
+def test_save_config_for_hf_preserves_file_on_serialization_error(tmp_path):
+    model = SimpleNamespace(model_cfg={"vision_cfg": {"act_layer": torch.nn.SiLU}})
+    path = tmp_path / "open_clip_config.json"
+    path.write_text("{}", encoding="utf-8")
+    with pytest.raises(TypeError, match="JSON-compatible model_config"):
+        save_config_for_hf(model, path)
+    assert path.read_text(encoding="utf-8") == "{}"
+
+
 def test_save_for_hf_ignores_non_dict_tokenizer_save_result(tmp_path):
     class TupleReturningTokenizer:
         def save_pretrained(self, dest):

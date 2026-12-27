@@ -78,7 +78,7 @@ def _with_tiktoken_assets(model_config: Optional[dict], tokenizer_assets: Option
 
 def save_config_for_hf(
         model,
-        config_path: str,
+        config_path: Union[str, Path],
         model_config: Optional[dict] = None,
 ):
     hf_config = {
@@ -97,8 +97,14 @@ def save_config_for_hf(
             preprocess_cfg['resize_mode'] = other_pp['resize_mode']
         hf_config['preprocess_cfg'] = preprocess_cfg
 
-    with config_path.open('w') as f:
-        json.dump(hf_config, f, indent=2)
+    try:
+        config_json = json.dumps(hf_config, indent=2)
+    except TypeError as e:
+        raise TypeError(
+            f"Cannot serialize the Hugging Face config to JSON: {e}. "
+            "Pass an explicit JSON-compatible model_config for export."
+        ) from e
+    Path(config_path).write_text(config_json, encoding='utf-8')
 
 
 def save_for_hf(
