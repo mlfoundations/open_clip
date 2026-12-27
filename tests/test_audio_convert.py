@@ -122,10 +122,8 @@ def test_random_transformers_clap_state_dict_loads_into_native(enable_fusion, mo
 @pytest.mark.parametrize("fusion_type", ["iaff_2d", "daf_2d", "aff_1d", "channel_map", "None"])
 def test_htsat_rejects_unsupported_fusion_type(fusion_type):
     from open_clip.audio.config import CLIPAudioCfg
-    from open_clip.audio.htsat import HTSATEncoder, PatchEmbed
+    from open_clip.audio.htsat import HTSATEncoder
 
-    with pytest.raises(ValueError, match="aff_2d"):
-        PatchEmbed(enable_fusion=True, fusion_type=fusion_type)
     with pytest.raises(ValueError, match="aff_2d"):
         HTSATEncoder(config=CLIPAudioCfg(), enable_fusion=True, fusion_type=fusion_type)
 

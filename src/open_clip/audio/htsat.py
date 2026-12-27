@@ -117,11 +117,8 @@ class PatchEmbed(nn.Module):
             flatten=True,
             patch_stride=16,
             enable_fusion=False,
-            fusion_type="aff_2d",
     ):
         super().__init__()
-        if enable_fusion and fusion_type != "aff_2d":
-            raise ValueError(f"Unsupported HTSAT fusion_type {fusion_type!r}; only 'aff_2d' is supported.")
         img_size = to_2tuple(img_size)
         patch_size = to_2tuple(patch_size)
         patch_stride = to_2tuple(patch_stride)
@@ -135,7 +132,6 @@ class PatchEmbed(nn.Module):
         self.embed_dim = embed_dim
 
         self.enable_fusion = enable_fusion
-        self.fusion_type = fusion_type
 
         padding = ((patch_size[0] - patch_stride[0]) // 2, (patch_size[1] - patch_stride[1]) // 2)
 
@@ -798,7 +794,6 @@ class HTSATEncoder(nn.Module):
         self.use_checkpoint = use_checkpoint
 
         self.enable_fusion = enable_fusion
-        self.fusion_type = fusion_type
 
         #  process mel-spec ; used only once
         self.freq_ratio = self.spec_size // self.config.mel_bins
@@ -842,7 +837,6 @@ class HTSATEncoder(nn.Module):
             norm_layer=self.norm_layer,
             patch_stride=patch_stride,
             enable_fusion=self.enable_fusion,
-            fusion_type=self.fusion_type,
         )
 
         num_patches = self.patch_embed.num_patches
