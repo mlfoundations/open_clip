@@ -85,13 +85,20 @@ def test_hf_text_encoder_clap_mlp_projection_matches_transformers_clap_shape():
     assert encoder.proj[2].bias.shape == (4,)
 
 
-def test_random_transformers_clap_state_dict_loads_into_native():
+@pytest.mark.parametrize(
+    "enable_fusion, model_name",
+    [
+        (False, "CLAP-HTSAT-tiny-Roberta-base"),
+        (True, "CLAP-HTSAT-tiny-Roberta-base-fused"),
+    ],
+)
+def test_random_transformers_clap_state_dict_loads_into_native(enable_fusion, model_name):
     transformers = pytest.importorskip("transformers")
 
-    hf_model = transformers.ClapModel(transformers.ClapConfig())
+    hf_model = transformers.ClapModel(transformers.ClapConfig(audio_config={"enable_fusion": enable_fusion}))
     converted = convert_hf_clap_state_dict(hf_model.state_dict())
     native = open_clip.create_model(
-        "CLAP-HTSAT-tiny-Roberta-base",
+        model_name,
         pretrained=None,
         load_weights=False,
         pretrained_text=False,
@@ -110,6 +117,17 @@ def test_random_transformers_clap_state_dict_loads_into_native():
         "audio.encoder.head.weight",
         "audio.encoder.head.bias",
     }
+
+
+@pytest.mark.parametrize("fusion_type", ["iaff_2d", "daf_2d", "aff_1d", "channel_map", "None"])
+def test_htsat_rejects_unsupported_fusion_type(fusion_type):
+    from open_clip.audio.config import CLIPAudioCfg
+    from open_clip.audio.htsat import HTSATEncoder, PatchEmbed
+
+    with pytest.raises(ValueError, match="aff_2d"):
+        PatchEmbed(enable_fusion=True, fusion_type=fusion_type)
+    with pytest.raises(ValueError, match="aff_2d"):
+        HTSATEncoder(config=CLIPAudioCfg(), enable_fusion=True, fusion_type=fusion_type)
 
 
 def test_htsat_loads_legacy_torchlibrosa_checkpoint_strict(tmp_path):
