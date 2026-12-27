@@ -327,3 +327,18 @@ def test_build_zero_shot_classifier_mixed_templates(builder):
 
     assert actual.shape == (8, 3)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("builder", [build_zero_shot_classifier, build_zero_shot_classifier_legacy])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_zero_shot_classifier_cancelling_templates(builder, dtype):
+    def tokenizer(prompts):
+        features = {"up": [1, 0], "down": [-1, 0], "left": [0, 1]}
+        return torch.tensor([features[p] for p in prompts], dtype=dtype)
+
+    def model(text):
+        return {"text_features": text}
+
+    weights = builder(model, tokenizer, ["up", "left"], ["{}", lambda name: "down" if name == "up" else name])
+
+    torch.testing.assert_close(weights, torch.tensor([[0, 0], [0, 1]], dtype=dtype))
