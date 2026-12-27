@@ -497,7 +497,7 @@ def parse_args(args):
     )
     parser.add_argument(
         '--force-image-size', type=int, nargs='+', default=None,
-        help='Override default image size'
+        help='Override the image size for the model and its distillation teacher.'
     )
     parser.add_argument(
         "--force-quick-gelu",

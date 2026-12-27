@@ -228,6 +228,7 @@ def main(args):
             args.distill_pretrained,
             device=device,
             precision=args.precision,
+            force_image_size=args.force_image_size,
             output_dict=True,
             cache_dir=args.cache_dir,
         )
