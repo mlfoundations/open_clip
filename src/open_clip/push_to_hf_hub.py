@@ -28,7 +28,7 @@ except ImportError:
     _has_safetensors = False
 
 from .constants import HF_WEIGHTS_NAME, HF_SAFE_WEIGHTS_NAME, HF_CONFIG_NAME
-from .factory import create_model_from_pretrained, get_model_config, get_tokenizer
+from .factory import create_model_from_pretrained, get_tokenizer
 from .tokenizer import HFTokenizer, SigLipTokenizer, TikTokenTokenizer, Tokenizer
 
 
@@ -42,6 +42,14 @@ _HF_TOKENIZER_FILE_PATTERNS = (
     'spiece.model',
     'sentencepiece.bpe.model',
 )
+
+
+def _resolve_model_config(model, model_config: Optional[dict]) -> dict:
+    if model_config is None:
+        model_config = getattr(model, 'model_cfg', None)
+    if model_config is None:
+        raise ValueError("Pass model_config when exporting a model without model.model_cfg.")
+    return model_config
 
 
 def _get_text_config(model_config: Optional[dict]) -> dict:
@@ -71,10 +79,10 @@ def _with_tiktoken_assets(model_config: Optional[dict], tokenizer_assets: Option
 def save_config_for_hf(
         model,
         config_path: str,
-        model_config: Optional[dict],
+        model_config: Optional[dict] = None,
 ):
     hf_config = {
-        'model_cfg': model_config,
+        'model_cfg': _resolve_model_config(model, model_config),
     }
     visual = getattr(model, 'visual', None)
     if visual is not None:
@@ -96,11 +104,15 @@ def save_config_for_hf(
 def save_for_hf(
     model,
     tokenizer: Tokenizer,
-    model_config: dict,
-    save_directory: str,
+    model_config: Optional[dict] = None,
+    save_directory: Optional[str] = None,
     safe_serialization: Union[bool, str] = 'both',
     skip_weights : bool = False,
 ):
+    """Save weights, tokenizer and config. Defaults to the factory model's resolved architecture."""
+    if save_directory is None:
+        raise ValueError("save_directory is required")
+    model_config = _resolve_model_config(model, model_config)
     config_filename = HF_CONFIG_NAME
 
     save_directory = Path(save_directory)
@@ -130,8 +142,8 @@ def save_for_hf(
 def push_to_hf_hub(
     model,
     tokenizer: Tokenizer,
-    model_config: Optional[dict],
-    repo_id: str,
+    model_config: Optional[dict] = None,
+    repo_id: Optional[str] = None,
     commit_message: str = 'Add model',
     token: Optional[str] = None,
     revision: Optional[str] = None,
@@ -140,6 +152,10 @@ def push_to_hf_hub(
     model_card: Optional[dict] = None,
     safe_serialization: Union[bool, str] = 'both',
 ):
+    """Push a model to the Hub, using model.model_cfg unless an explicit config is supplied."""
+    if repo_id is None:
+        raise ValueError("repo_id is required")
+    model_config = _resolve_model_config(model, model_config)
     uses_tiktoken = _uses_tiktoken(tokenizer, model_config)
     delete_patterns = _HF_TOKENIZER_FILE_PATTERNS if uses_tiktoken else None
     if not isinstance(tokenizer, (HFTokenizer, SigLipTokenizer)) and not uses_tiktoken:
@@ -219,9 +235,13 @@ def push_pretrained_to_hf_hub(
     hf_tokenizer_self: bool = False,
     **kwargs,
 ):
-    model, preprocess_eval = create_model_from_pretrained(
+    # Preserve the OpenAI export default on the model itself.
+    if pretrained == 'openai':
+        kwargs.setdefault('force_quick_gelu', True)
+    model = create_model_from_pretrained(
         model_name,
         pretrained=pretrained,
+        return_transform=False,
         precision=precision,
         image_mean=image_mean,
         image_std=image_std,
@@ -229,15 +249,12 @@ def push_pretrained_to_hf_hub(
         image_resize_mode=image_resize_mode,
         **kwargs,
     )
-    model_config = get_model_config(model_name)
-    if pretrained == 'openai':
-        model_config['quick_gelu'] = True
-    assert model_config
-
-    tokenizer = get_tokenizer(model_name)
+    model_config = model.model_cfg
+    tokenizer = get_tokenizer(model_name, model_cfg=model_config, cache_dir=kwargs.get('cache_dir'))
     if hf_tokenizer_self:
         # make hf tokenizer config in the uploaded model point to self instead of original location
-        model_config['text_cfg']['hf_tokenizer_name'] = repo_id
+        model_config = deepcopy(model_config)
+        _get_text_config(model_config)['hf_tokenizer_name'] = repo_id
 
     push_to_hf_hub(
         model=model,

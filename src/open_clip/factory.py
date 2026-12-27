@@ -391,7 +391,8 @@ def create_model(
         **model_kwargs: Additional keyword arguments for model constructor (highest override priority).
 
     Returns:
-        The created model instance.
+        The created model instance. Its ``model_cfg`` holds the resolved architecture for export,
+        before runtime weight-loading and precision settings are applied.
     """
     schema, identifier = parse_model_name(model_name)
     if 'pretrained_hf' in model_kwargs:
@@ -569,6 +570,20 @@ def create_model(
     else:
         _logger.info("No potential checkpoint path found from config source or pretrained arg.")
 
+    # Strip removed legacy kwargs that external callers may still pass
+    if 'jit' in model_kwargs:
+        model_kwargs.pop('jit')
+        warnings.warn(
+            "The 'jit' argument has been removed from create_model(). "
+            "TorchScript support is no longer available.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
+    # Keep the architecture for export before adding runtime-only tower loading options.
+    # Constructor kwargs take precedence over the resolved config.
+    resolved_cfg = deepcopy({**model_cfg, **model_kwargs})
+
     # Set default base weight loading flags for image and text towers
     # Only load base pretrained weights if other weights will not be loaded into respective towers
     enable_default_image_weights = (
@@ -609,6 +624,7 @@ def create_model(
             # single text decoder serving both contrastive & caption passes
             model_class = MaMMUT
         elif custom_text:
+            resolved_cfg['custom_text'] = True
             if family is ModelFamily.COCA:
                 model_class = CoCa
             else:
@@ -616,26 +632,15 @@ def create_model(
         else:
             model_class = CLIP
 
-    # Strip removed legacy kwargs that external callers may still pass
-    if 'jit' in model_kwargs:
-        model_kwargs.pop('jit')
-        warnings.warn(
-            "The 'jit' argument has been removed from create_model(). "
-            "TorchScript support is no longer available.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
-    # Apply final **kwargs overrides (highest priority) to a copy of model_cfg
-    final_model_cfg = deepcopy(model_cfg)
-    final_model_cfg.update(model_kwargs)
+    model_cfg.update(model_kwargs)
 
     # Get casting dtype based on precision argument
     cast_dtype = get_cast_dtype(precision)
 
     # Instantiate the model
     _logger.info(f"Instantiating model architecture: {model_class.__name__}")
-    model = model_class(**final_model_cfg, cast_dtype=cast_dtype)
+    model = model_class(**model_cfg, cast_dtype=cast_dtype)
+    model.model_cfg = resolved_cfg
     # Resolved traits (family + tower-level facts) ride on the model; see model_traits.get_model_traits.
     model.traits = traits_from_model(model)
     _set_model_device_and_precision(model, device, precision, is_timm_model)
@@ -857,10 +862,12 @@ def get_tokenizer(
         model_name: str = '',
         context_length: Optional[int] = None,
         cache_dir: Optional[str] = None,
+        model_cfg: Optional[dict] = None,
         **kwargs, # Additional tokenizer kwargs passed to constructor
 ) -> Tokenizer:
     """
     Gets the appropriate tokenizer based on the model identifier schema or name.
+    Pass ``model.model_cfg`` to reuse a factory model's resolved config and tokenizer settings.
 
     `model_name` can specify source via schema:
       - 'ViT-B-32': Looks up built-in config to determine tokenizer type.
@@ -870,15 +877,16 @@ def get_tokenizer(
     schema, identifier = parse_model_name(model_name)
 
     config = {} # Stores the loaded model_cfg relevant section (usually text_cfg)
-    local_dir_path = None # Store path if schema is local-dir to resolve relative paths
+    local_dir_path = Path(identifier) if schema == 'local-dir' else None
     hf_fallback_id = None
 
     # Determine Configuration Source based on Schema
     _logger.info(f"Parsing tokenizer identifier. Schema: {schema}, Identifier: {identifier}")
 
-    if schema == 'local-dir':
+    if model_cfg is not None:
+        config = model_cfg
+    elif schema == 'local-dir':
         # Handle local directory schema
-        local_dir_path = Path(identifier) # Store the path for later use
         if not local_dir_path.is_dir():
             raise FileNotFoundError(f"Directory specified via 'local-dir:' schema not found at {local_dir_path}")
         local_config_path = local_dir_path / 'open_clip_config.json'
@@ -945,8 +953,7 @@ def get_tokenizer(
         context_length = text_config.get('context_length', DEFAULT_CONTEXT_LENGTH)
 
     # Merge tokenizer kwargs: function kwargs override config kwargs
-    tokenizer_kwargs = text_config.get('tokenizer_kwargs', {}) # Start with config kwargs
-    tokenizer_kwargs.update(kwargs) # Apply caller kwargs, overriding config ones
+    tokenizer_kwargs = {**text_config.get('tokenizer_kwargs', {}), **kwargs}
 
     # Get the specified HF tokenizer name from config, if any
     hf_tokenizer_name = text_config.get('hf_tokenizer_name', '')

@@ -203,12 +203,16 @@ def test_force_naflex_vision_passes_use_naflex_to_timm(monkeypatch):
     assert "enable_patch_interpolator" not in captured  # opt-in only
 
     captured.clear()
-    factory.create_model(
+    model = factory.create_model(
         "test-eva-naflex",
         load_weights=False,
+        pretrained_image=True,
         force_naflex_vision=True,
         force_naflex_patch_interp=True,
     )
+    vision_cfg = model.model_cfg["vision_cfg"]
+    assert vision_cfg["timm_model_kwargs"]["use_naflex"] and vision_cfg["naflex_patch_interp"]
+    assert captured["pretrained"] and not vision_cfg["timm_model_pretrained"]
     assert captured["use_naflex"] is True
     assert captured["enable_patch_interpolator"] is True
 
