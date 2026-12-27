@@ -812,3 +812,22 @@ def test_hf_layer_groups_cover_final_norm(arch):
 
     enc.lock(unlocked_layers=0, freeze_layer_norm=True)
     assert [n for n, p in enc.named_parameters() if p.requires_grad] == []
+
+
+@pytest.mark.parametrize("arch", ["m2m_100", "modernbert"])
+def test_hf_lock_keeps_layer_norms_trainable(arch):
+    pytest.importorskip("transformers")
+    from open_clip.hf_model import HFTextEncoder
+
+    enc = HFTextEncoder(arch, 16, config=_tiny_hf_config(arch), pooler_type="mean_pooler", proj_type="linear")
+    norm_params = {p for m in enc.modules() if isinstance(m, torch.nn.LayerNorm) for p in m.parameters()}
+    assert norm_params
+
+    enc.lock(unlocked_layers=0, freeze_layer_norm=False)
+    assert {p for p in enc.parameters() if p.requires_grad} == norm_params
+
+    enc.lock(unlocked_layers=1, freeze_layer_norm=False)
+    assert {p for p in enc.parameters() if p.requires_grad} == norm_params | set(enc.proj.parameters())
+
+    enc.lock(unlocked_layers=0, freeze_layer_norm=True)
+    assert not any(p.requires_grad for p in enc.parameters())

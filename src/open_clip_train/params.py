@@ -684,7 +684,7 @@ def parse_args(args):
         default=True,
         action=argparse.BooleanOptionalAction,
         help="Freeze LayerNorm weights in locked text tower layers (default: True; pass "
-             "--no-lock-text-freeze-layer-norm to leave BERT-style HF LayerNorms trainable).",
+             "--no-lock-text-freeze-layer-norm to keep torch.nn.LayerNorm trainable in Hugging Face text towers).",
     )
     parser.add_argument(
         "--log-every-n-steps",
