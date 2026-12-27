@@ -155,7 +155,9 @@ def test_save_for_hf_tiktoken_does_not_write_hf_clip_tokenizer_files(tmp_path):
     }
     tokenizer = TikTokenTokenizer(encoding_name="r50k_base", context_length=16)
 
-    save_for_hf(model, tokenizer, model_config, tmp_path, skip_weights=True)
+    model.model_cfg = model_config
+    save_for_hf(model, tokenizer, save_directory=tmp_path, skip_weights=True)
+    assert "tiktoken_bpe_path" not in model.model_cfg["text_cfg"]
 
     saved = json.loads((tmp_path / "open_clip_config.json").read_text())
     saved_text_cfg = saved["model_cfg"]["text_cfg"]
@@ -295,6 +297,9 @@ def test_local_dir_tiktoken_asset_paths_are_valid_model_cfg_fields(tmp_path, mon
     resolved_model_cfg = open_clip.get_model_config(f"local-dir:{tmp_path}")
     assert resolved_model_cfg["text_cfg"]["tiktoken_bpe_path"] == "open_clip_tiktoken/r50k_base.tiktoken"
     assert resolved_model_cfg["text_cfg"]["tiktoken_config_path"] == "open_clip_tiktoken/r50k_base.json"
+    # GenLIP and GenLAP use a separate text config with the same tokenizer assets.
+    from open_clip.naflex_genlip_model import NaFlexGenLipTextCfg
+    NaFlexGenLipTextCfg(**resolved_model_cfg["text_cfg"])
     open_clip.create_model(f"local-dir:{tmp_path}", load_weights=False)
 
     import tiktoken
@@ -389,7 +394,8 @@ def test_push_to_hf_hub_tiktoken_deletes_stale_hf_tokenizer_files(monkeypatch, r
         },
     }
 
-    hf_push.push_to_hf_hub(model, tokenizer, model_config, repo_id=repo_id)
+    model.model_cfg = model_config
+    hf_push.push_to_hf_hub(model, tokenizer, repo_id=repo_id)
 
     assert captured["requested_repo_id"] == repo_id
     assert captured["upload_kwargs"]["repo_id"] == "rwightman/foo"
@@ -399,3 +405,36 @@ def test_push_to_hf_hub_tiktoken_deletes_stale_hf_tokenizer_files(monkeypatch, r
     assert "tokenizer_config.json" in delete_patterns
     assert "vocab.json" in delete_patterns
     assert "merges.txt" in delete_patterns
+
+
+def test_push_pretrained_round_trips_resolved_config(monkeypatch, tmp_path):
+    hf_push = importlib.import_module("open_clip.push_to_hf_hub")
+    name = "test-push-overrides"
+    monkeypatch.setitem(open_clip.factory._MODEL_CONFIGS, name, {
+        "embed_dim": 32,
+        "vision_cfg": {"image_size": 32, "layers": 1, "width": 64, "patch_size": 8},
+        "text_cfg": {"context_length": 77, "vocab_size": 64, "width": 64, "heads": 2, "layers": 1},
+    })
+    checkpoint = tmp_path / "trained.pt"
+    torch.save(open_clip.create_model(name).state_dict(), checkpoint)
+
+    saved_dir = tmp_path / "saved"
+
+    def save_locally(model, tokenizer, model_config, repo_id, **kwargs):
+        assert tokenizer.context_length == 32
+        save_for_hf(model, tokenizer, model_config, repo_id, safe_serialization=False)
+
+    monkeypatch.setattr(hf_push, "push_to_hf_hub", save_locally)
+    overrides = dict(force_custom_text=True, force_quick_gelu=True, force_image_size=64,
+                     force_context_length=32, force_patch_dropout=0.25)
+    hf_push.push_pretrained_to_hf_hub(name, str(checkpoint), str(saved_dir), **overrides)
+    model = open_clip.create_model(name, pretrained=str(checkpoint), **overrides).eval()
+    reloaded = open_clip.create_model(f"local-dir:{saved_dir}", require_pretrained=True).eval()
+    assert reloaded.model_cfg == model.model_cfg
+    assert reloaded.model_cfg["quick_gelu"] and reloaded.model_cfg["custom_text"]
+    assert reloaded.model_cfg["vision_cfg"]["patch_dropout"] == 0.25
+
+    image, text = torch.randn(1, 3, 64, 64), torch.randint(0, 64, (1, 32))
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded.encode_image(image), model.encode_image(image))
+        torch.testing.assert_close(reloaded.encode_text(text), model.encode_text(text))

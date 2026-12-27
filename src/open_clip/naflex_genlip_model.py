@@ -71,6 +71,8 @@ class NaFlexGenLipTextCfg:
     tokenizer_type: str = 'tiktoken'
     tiktoken_name: str = 'cl100k_base'
     pre_norm: bool = False  # LayerNorm on the width-projected token embeddings before the trunk
+    tiktoken_bpe_path: Optional[str] = None
+    tiktoken_config_path: Optional[str] = None
 
 
 @dataclass
