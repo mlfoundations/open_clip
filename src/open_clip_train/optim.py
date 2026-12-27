@@ -262,6 +262,7 @@ def _tower_lr_scales(
         image_lr_scale: Optional[float],
         audio_lr_scale: Optional[float],
         pooler_in_head: bool,
+        image_groups=None,
 ) -> Dict[int, float]:
     """Map each parameter id in an overridden tower to its tower-level ``lr_scale`` multiplier."""
     tower_scale: Dict[int, float] = {}
@@ -286,7 +287,10 @@ def _tower_lr_scales(
             raise ValueError(
                 "--image-lr requires a separate image tower, but model.visual shares the unified model.trunk."
             )
-        tower_scale.update((id(p), image_lr_scale) for p in visual.parameters())
+        image_params = visual.parameters() if image_groups is None else (
+            p for _, members in image_groups for p in _group_parameters(members)
+        )
+        tower_scale.update((id(p), image_lr_scale) for p in image_params)
     if audio_lr_scale is not None:
         audio = getattr(model, "audio", None)
         if audio is None:
@@ -345,8 +349,12 @@ def layer_decay_param_groups(
         if groups is None:
             raise ValueError("text layer-wise LR decay requested but the model has no text tower with layer_groups().")
         _assign_group_scales(groups, text_layer_decay, param_scale)
+    # CoCa can own image poolers outside model.visual. Resolve the complete tower once for both LR policies.
+    image_groups = None
+    if (image_layer_decay or image_lr_scale is not None) and hasattr(model, "image_layer_groups"):
+        image_groups = model.image_layer_groups()
     if image_layer_decay:
-        groups = _tower_layer_groups_of(model, "visual", pooler_in_head)
+        groups = image_groups or _tower_layer_groups_of(model, "visual", pooler_in_head)
         if groups is None:
             raise ValueError("image layer-wise LR decay requested but model.visual has no layer_groups().")
         _assign_group_scales(groups, image_layer_decay, param_scale)
@@ -356,7 +364,7 @@ def layer_decay_param_groups(
             raise ValueError("audio layer-wise LR decay requested but model.audio has no layer_groups().")
         _assign_group_scales(groups, audio_layer_decay, param_scale)
 
-    tower_scale = _tower_lr_scales(model, text_lr_scale, image_lr_scale, audio_lr_scale, pooler_in_head)
+    tower_scale = _tower_lr_scales(model, text_lr_scale, image_lr_scale, audio_lr_scale, pooler_in_head, image_groups)
     buckets: Dict[tuple, Dict] = {}
     for name, p in model.named_parameters():
         if not p.requires_grad:

@@ -137,15 +137,17 @@ class TimmModel(nn.Module):
             groups.append(("proj", [self.head]))
         return groups
 
-    def lock(self, unlocked_groups: int = 0, freeze_bn_stats: bool = False):
+    def lock(self, unlocked_groups: int = 0, freeze_bn_stats: bool = False, *, groups=None):
         """ lock modules
         Args:
             unlocked_groups (int): leave last n layer groups unlocked (default: 0); 0 freezes the whole tower
                 (adapter head included). Counts top groups via the shared ``layer_groups`` enumeration.
+            groups: optional groups including a model-level image head (CoCa).
         """
         # Set every group explicitly (frozen -> False, unlocked -> True) so repeated calls with different counts
         # are idempotent (progressive unfreezing / multi-stage training).
-        groups = self.layer_groups()
+        if groups is None:
+            groups = self.layer_groups()
         n_freeze = len(groups) if not unlocked_groups else len(groups) - unlocked_groups
         frozen_trunk_ids = []
         for i, (name, members) in enumerate(groups):
