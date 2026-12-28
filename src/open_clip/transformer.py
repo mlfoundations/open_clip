@@ -77,6 +77,22 @@ class PatchDropout(nn.Module):
         return x
 
 
+def _masked_softmax(attn: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
+    """Match SDPA's zero attention for fully masked queries, including leading pads under causality."""
+    if mask is None:
+        return attn.softmax(dim=-1)
+    if mask.dtype == torch.bool:
+        attn.masked_fill_(~mask, float("-inf"))
+        empty = ~mask.any(dim=-1, keepdim=True)
+    else:
+        mask = mask.to(dtype=attn.dtype)
+        attn = attn + mask
+        empty = mask.isneginf().all(dim=-1, keepdim=True)
+    # Avoid NaNs in backward as well: softmax must never see a row of all -inf.
+    attn.masked_fill_(empty, 0.)
+    return attn.softmax(dim=-1).masked_fill(empty, 0.)
+
+
 class Attention(nn.Module):
     def __init__(
             self,
@@ -227,12 +243,7 @@ class Attention(nn.Module):
             attn = F.normalize(q, dim=-1) @ F.normalize(k, dim=-1).transpose(-1, -2)
             logit_scale = torch.clamp(self.logit_scale, max=self.logit_scale_max).exp().to(attn.dtype)
             attn = attn * logit_scale
-            if attn_mask is not None:
-                if attn_mask.dtype == torch.bool:
-                    attn.masked_fill_(~attn_mask, float("-inf"))
-                else:
-                    attn = attn + attn_mask.to(dtype=attn.dtype)
-            attn = attn.softmax(dim=-1)
+            attn = _masked_softmax(attn, attn_mask)
             attn = self.attn_drop(attn)
             x = attn @ v
         else:
@@ -248,12 +259,7 @@ class Attention(nn.Module):
             else:
                 q = q * self.scale
                 attn = q @ k.transpose(-1, -2)
-                if attn_mask is not None:
-                    if attn_mask.dtype == torch.bool:
-                        attn.masked_fill_(~attn_mask, float("-inf"))
-                    else:
-                        attn = attn + attn_mask.to(dtype=attn.dtype)
-                attn = attn.softmax(dim=-1)
+                attn = _masked_softmax(attn, attn_mask)
                 attn = self.attn_drop(attn)
                 x = attn @ v
 
@@ -1851,7 +1857,7 @@ class TextTransformer(nn.Module):
                 "already unreachable under the causal mask); it only applies with no_causal_mask=True.",
                 UserWarning,
             )
-        self.correct_cls_mask = correct_cls_mask  # use the correct cls mask for CoCa (original is wrong)
+        self.correct_cls_mask = correct_cls_mask
 
         self.token_embedding = nn.Embedding(vocab_size, width)
         if embed_cls:
@@ -1965,9 +1971,8 @@ class TextTransformer(nn.Module):
             valid = text != self.pad_id  # [B, L] (True = keep), pad-value fallback
 
         if self.cls_emb is not None:
-            cls_valid = valid.new_ones(valid.size(0), 1) # [B, 1]
-            # cls mask pos at end if correct or front for incorrect legacy mode in existing CoCa weights
-            valid = torch.cat([valid, cls_valid] if self.correct_cls_mask else [cls_valid, valid], 1)
+            # CLS is always last. Legacy CoCa reads only text keys, CoCa2 also reads CLS.
+            valid = F.pad(valid, (0, 1), value=self.correct_cls_mask)
 
         # broadcast over query dimension
         key_mask = valid.unsqueeze(1).expand(-1, seq_len, -1)  # [B, Q, K]

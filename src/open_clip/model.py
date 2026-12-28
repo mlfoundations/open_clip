@@ -102,8 +102,7 @@ class CLIPTextCfg:
     mlp_ratio: float = 4.0
     ls_init_value: Optional[float] = None  # layer scale initial value
     embed_cls: bool = False
-    # correct cls/pad additive-mask construction for CoCa (legacy False = historical off-by-one where the
-    # mask is built as if the cls token were at the front while it is appended at the end)
+    # Allow the appended CLS to attend to itself (CoCa2). Legacy CoCa attends only to valid text.
     correct_cls_mask: bool = False
     use_pad_mask: bool = False  # mask pad keys in bi-directional (no_causal_mask) mode
     # id that fills padding positions (tower masking, caption-loss ignore_index, generation default).
