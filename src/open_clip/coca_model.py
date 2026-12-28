@@ -456,7 +456,8 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
     def _generation_components(self):
         return dict(
             image_embs_fn=lambda images: self._encode_image(images)[1],
-            text_encoder_fn=lambda ids: self._encode_text(ids)[1],
+            # Active prefixes are unpadded after prompt trimming. A generated 0 can be a real token.
+            text_encoder_fn=lambda ids: self._encode_text(ids, text_valid=torch.ones_like(ids, dtype=torch.bool))[1],
             text_decoder_fn=self.text_decoder,
             decoder=self.text_decoder,
         )

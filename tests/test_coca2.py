@@ -189,19 +189,30 @@ def test_coca_lock_image_tower_training_step():
     assert any(n.startswith('text_decoder.') for n in changed)
 
 
-def test_correct_cls_mask_config_plumbing():
-    """correct_cls_mask now flows config -> tower (it previously wasn't a CLIPTextCfg field at all)."""
-    legacy = _tiny_coca(seed=0)
-    fixed = _tiny_coca(seed=0, correct_cls_mask=True)
-    assert legacy.text.correct_cls_mask is False
-    assert fixed.text.correct_cls_mask is True
-    # same weights, different mask construction: padded input diverges
-    fixed.load_state_dict(legacy.state_dict())
-    text = torch.tensor([[1, 5, 8, 2, 0, 0, 0, 0]])
+@pytest.mark.parametrize('correct_cls_mask', [False, True])
+def test_coca_cls_mask(correct_cls_mask):
+    model = _tiny_coca(correct_cls_mask=correct_cls_mask).eval()
+    text = torch.tensor([[1, 0, 8, 2, 0, 0]])
+    valid = torch.tensor([[True, True, True, True, False, False]])
     with torch.no_grad():
-        f_legacy = legacy.eval().encode_text(text)
-        f_fixed = fixed.eval().encode_text(text)
-    assert not torch.allclose(f_legacy, f_fixed)
+        _, mask = model.text._embeds(text, attention_mask=valid)
+        expected = torch.tensor([True, True, True, True, False, False, correct_cls_mask])
+        assert torch.equal(mask[0, -1].isfinite(), expected)
+        # A masked first pad must not affect the contrastive embedding.
+        ref = model.encode_text(text, text_valid=valid)
+        text[0, 4] = 9
+        torch.testing.assert_close(model.encode_text(text, text_valid=valid), ref)
+
+
+@pytest.mark.parametrize('scaled_cosine', [False, True])
+def test_coca_fully_masked_queries(scaled_cosine):
+    tower = _tiny_coca(scaled_cosine_attn=scaled_cosine).text
+    for block in tower.transformer.resblocks:
+        block.attn.use_sdpa = False
+    pooled, tokens = tower(torch.tensor([[0, 0, 0], [0, 1, 2]]))
+    assert pooled.isfinite().all() and tokens.isfinite().all()
+    (pooled.sum() + tokens.sum()).backward()
+    assert all(p.grad.isfinite().all() for p in tower.parameters() if p.grad is not None)
 
 
 def test_coca2_config():
@@ -456,6 +467,19 @@ def test_coca_generate_with_non_native_text_tower_no_token_embedding():
     )
     assert out.shape[0] == 2 and out.shape[1] <= 8
     assert torch.equal(out[:, 0], torch.full_like(out[:, 0], 1))
+
+
+def test_coca_generate_preserves_valid_zero_token():
+    transformers = pytest.importorskip('transformers')
+    model = _tiny_coca(bos_id=1, eos_id=2).eval()
+    image = torch.randn(1, 3, 64, 64)
+    prompt = torch.tensor([[1, 0, 5, 0]])
+    valid = torch.tensor([[True, True, True, False]])
+    config = transformers.GenerationConfig(max_new_tokens=1, return_dict_in_generate=True, output_scores=True)
+    with torch.no_grad():
+        expected = model(image, prompt, text_valid=valid)['logits'][:, 2]
+        out = model.generate(image, text=prompt, text_valid=valid, generation_config=config)
+    torch.testing.assert_close(out.scores[0], expected)
 
 
 def test_coca_generate_keeps_provided_prompt_and_trims_common_padding():
