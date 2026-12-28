@@ -1974,7 +1974,11 @@ class TextTransformer(nn.Module):
             valid = text != self.pad_id  # [B, L] (True = keep), pad-value fallback
 
         if self.cls_emb is not None:
-            # CLS is always last. Legacy CoCa reads only text keys, CoCa2 also reads CLS.
+            # Legacy CoCa appended CLS but prepended its mask entry, exposing the first pad
+            # and masking CLS on right-padded inputs. We fix the alignment but intentionally
+            # keep CLS masked as a key for legacy models. Attending only to valid text slightly
+            # improved ImageNet zero-shot top-1 on all four released checkpoints (#1352).
+            # CoCa2 allows CLS to attend to itself.
             valid = F.pad(valid, (0, 1), value=self.correct_cls_mask)
 
         # broadcast over query dimension
