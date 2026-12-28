@@ -947,10 +947,18 @@ def text_global_pool(
         assert text is not None
         pooled = x[torch.arange(x.shape[0], device=x.device), text.argmax(dim=-1)]
     elif pool_type == 'eos':
-        # take features from tokenizer specific eos
         assert text is not None
         assert eos_token_id is not None
-        idx = (text == eos_token_id).int().argmax(dim=-1)
+        eos = text == eos_token_id
+        if valid is not None:
+            valid = valid.bool()
+            eos = eos & valid
+        idx = eos.int().argmax(dim=-1)
+        if valid is not None:
+            # If EOS was truncated, pool the last valid token (index zero for an empty row).
+            positions = torch.arange(text.shape[1], device=text.device)
+            last_valid = torch.where(valid, positions, 0).amax(dim=-1)
+            idx = torch.where(eos.any(dim=-1), idx, last_valid)
         pooled = x[torch.arange(x.shape[0], device=x.device), idx]
     else:
         pooled = x
@@ -1330,12 +1338,7 @@ class ModernTextPool(nn.Module):
             weights = valid.to(x.dtype)
             return (x * weights.unsqueeze(-1)).sum(dim=1) / weights.sum(dim=1, keepdim=True).clamp(min=1)
         if self.pool_type == "eos":
-            # Pool at the first valid eos_id occurrence; rows without one (eos lost to truncation) fall back to
-            # the last valid (non-pad) token, which is where the eos would sit under the right-padded contract.
-            eos = (text == eos_id) & valid
-            last_valid = valid.long().sum(dim=1).sub(1).clamp(min=0)
-            idx = torch.where(eos.any(dim=1), eos.int().argmax(dim=1), last_valid)
-            return x[torch.arange(x.shape[0], device=x.device), idx]
+            return text_global_pool(x, text, pool_type='eos', eos_token_id=eos_id, valid=valid)
 
         b, l, c = x.shape
         # Cast the learned query latent at use so mixed-precision / partial-cast calls match x.dtype.
@@ -2071,7 +2074,8 @@ class TextTransformer(nn.Module):
             pooled = self.ln_final(pooled)  # final LN applied after pooling in this case
         else:
             x = self.ln_final(x)
-            pooled = text_global_pool(x, text, pool_type=self.pool_type, eos_token_id=getattr(self, "eos_id", None))
+            pooled = text_global_pool(
+                x, text, pool_type=self.pool_type, eos_token_id=getattr(self, "eos_id", None), valid=attention_mask)
 
         if self.text_projection is not None:
             if isinstance(self.text_projection, nn.Linear):
@@ -2111,7 +2115,8 @@ class TextTransformer(nn.Module):
             tokens = x[:, :-1]
         else:
             x = self.ln_final(x)
-            pooled = text_global_pool(x, text, pool_type=self.pool_type, eos_token_id=getattr(self, "eos_id", None))
+            pooled = text_global_pool(
+                x, text, pool_type=self.pool_type, eos_token_id=getattr(self, "eos_id", None), valid=attention_mask)
             tokens = x
 
         if self.text_projection is not None:
