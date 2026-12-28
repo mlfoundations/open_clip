@@ -1982,10 +1982,15 @@ class TextTransformer(nn.Module):
 
         x = self.token_embedding(text).to(cast_dtype)
 
-        # Optional class token (always appended ala CoCa)
+        pos = self.positional_embedding
         if self.cls_emb is not None:
-            x = torch.cat([x, _expand_token(self.cls_emb, x.size(0)).to(x.dtype)], 1)
+            # CoCa reserves the last position for CLS even when the text is shorter than the context.
+            cls = self.cls_emb.to(x.dtype) + pos[-1].to(cast_dtype)
+            x = x + pos[:-1].narrow(0, 0, seq_len).to(cast_dtype)
+            x = torch.cat([x, _expand_token(cls, B)], dim=1)
             seq_len += 1
+        else:
+            x = x + pos[:seq_len].to(cast_dtype)
 
         attn_mask = self.attn_mask  # Base causal mask (if any)
         if attn_mask is not None:
@@ -1999,15 +2004,6 @@ class TextTransformer(nn.Module):
             else:
                 attn_mask = add_mask
 
-        if self.cls_emb is not None and seq_len < self.positional_embedding.shape[0]:
-            # Reserve the last positional slot for the appended CLS token on shorter sequences.
-            pos_embed = torch.cat(
-                [self.positional_embedding[:seq_len - 1], self.positional_embedding[-1:]],
-                dim=0,
-            )
-        else:
-            pos_embed = self.positional_embedding[:seq_len]
-        x = x + pos_embed.to(cast_dtype)
         return x, attn_mask
 
     def forward_intermediates(
