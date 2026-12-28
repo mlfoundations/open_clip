@@ -155,6 +155,11 @@ def _paired_retrieval_ranks(
                 text_to_image_ranks[text_rows] += text_cmp(scores, targets[None, text_rows]).sum(dim=0)
                 del scores
 
+    # No score compares greater than a NaN target, which would leave broken pairs at rank 0. Rank them last.
+    invalid = targets.isnan()
+    image_to_text_ranks.masked_fill_(invalid, num_items - 1)
+    text_to_image_ranks.masked_fill_(invalid, num_items - 1)
+
     return image_to_text_ranks.cpu().numpy(), text_to_image_ranks.cpu().numpy()
 
 
