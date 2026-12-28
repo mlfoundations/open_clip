@@ -26,6 +26,7 @@ MICRO_BS = 2
 
 def _make_args(accum_freq=1):
     return types.SimpleNamespace(
+        device="cpu",
         accum_freq=accum_freq,
         grad_clip_norm=None,
         naflex_loss_scale='none',
@@ -33,11 +34,11 @@ def _make_args(accum_freq=1):
     )
 
 
-def _tiny_task():
+def _tiny_task(patch_dropout=0.0):
     torch.manual_seed(0)
     model = CLIP(
         embed_dim=32,
-        vision_cfg=dict(image_size=32, layers=2, width=64, patch_size=16),
+        vision_cfg=dict(image_size=32, layers=2, width=64, patch_size=16, patch_dropout=patch_dropout),
         text_cfg=dict(context_length=8, vocab_size=64, width=32, heads=2, layers=2),
         output_dict=True,
     ).double()
@@ -95,6 +96,57 @@ def test_grad_accum_matches_full_batch():
         assert torch.allclose(g_accum, g_full, rtol=1e-9, atol=1e-12), (
             f'{name}: accumulated gradient diverges from full-batch gradient (norm ratio {ratio:.4f})'
         )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_grad_accum_replays_patch_dropout(legacy):
+    task, model = _tiny_task(patch_dropout=0.5)
+    batches = [
+        {"image": torch.randn(n, 3, 32, 32, dtype=torch.float64), "text": torch.randint(1, 60, (n, 8))}
+        for n in (2, 3)
+    ]
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+
+    class Loader:
+        num_batches = len(batches)
+        num_samples = sum(len(b["text"]) for b in batches)
+
+        def __iter__(self):
+            for batch in batches:
+                torch.rand(1)  # Data augmentation can consume randomness between forwards.
+                yield batch
+
+    # Keep both graphs for the reference. A single larger forward can draw different masks.
+    before = torch.get_rng_state()
+    outputs = [model(**batch) for batch in Loader()]
+    loss = task.loss(
+        torch.cat([out["image_features"] for out in outputs]),
+        torch.cat([out["text_features"] for out in outputs]),
+        outputs[-1]["logit_scale"],
+    )
+    loss.backward()
+    expected = _grads(model)
+    after = torch.get_rng_state()
+    optimizer.zero_grad()
+
+    torch.set_rng_state(before)
+    args = _make_args(accum_freq=len(batches))
+    if legacy:
+        from open_clip_train.legacy_train import train_one_epoch
+
+        data = {"train": types.SimpleNamespace(dataloader=Loader(), set_epoch=lambda epoch: None)}
+        args.precision = "fp32"
+        args.distill = False
+        args.skip_scheduler = True
+        args.log_every_n_steps = 0
+        train_one_epoch(model, data, task.loss, 0, optimizer, None, None, None, args)
+    else:
+        state = ([], {})
+        for batch in Loader():
+            _train_step_eager(task, batch, state, optimizer, None, contextlib.nullcontext, args)
+
+    torch.testing.assert_close(_grads(model), expected, rtol=1e-9, atol=1e-12)
+    assert torch.equal(torch.get_rng_state(), after)
 
 
 @pytest.mark.parametrize('bias', [None, -1.0])

@@ -19,7 +19,7 @@ from open_clip_train.metrics import get_clip_metrics
 from open_clip_train.zero_shot import zero_shot_eval
 from open_clip_train.precision import get_autocast
 from open_clip_train.utils import (
-    AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output,
+    AccumulationRNG, AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output,
     reduce_losses_for_logging,
 )
 
@@ -54,7 +54,7 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
     sample_digits = math.ceil(math.log(dataloader.num_samples + 1, 10))
 
     if args.accum_freq > 1:
-        accum_images, accum_texts, accum_features = [], [], {}
+        accum_batches, accum_features = [], {}
 
     console_every = args.log_every_n_steps
     metric_every = getattr(args, "log_metric_every_n_steps", console_every)
@@ -95,6 +95,7 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
             # First, cache the features without any gradient tracking.
             with torch.no_grad():
                 with autocast():
+                    rng = AccumulationRNG(device)
                     model_out = model(images, texts)
                     model_out = _coca_apply_ar_shift(model_out, texts)
 
@@ -107,8 +108,7 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
                         else:
                             accum_features[key] = [val]
 
-                accum_images.append(images)
-                accum_texts.append(texts)
+                accum_batches.append((images, texts, rng))
 
             # If (i + 1) % accum_freq is not zero, move on to the next batch.
             if ((i + 1) % args.accum_freq) > 0:
@@ -119,12 +119,11 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
             # Re-do the forward pass for those batches, and use the cached features from the other batches as negatives.
             # Call backwards each time, but only step optimizer at the end.
             optimizer.zero_grad()
-            for j in range(args.accum_freq):
-                images = accum_images[j]
-                texts = accum_texts[j]
+            for j, (images, texts, rng) in enumerate(accum_batches):
                 is_last_step = j == args.accum_freq - 1
                 with autocast():
-                    model_out = model(images, texts)
+                    with rng.replay():
+                        model_out = model(images, texts)
                     model_out = _coca_apply_ar_shift(model_out, texts)
 
                     inputs_no_accum = pop_accum_scalars(model_out, is_last_step)
@@ -162,7 +161,7 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
 
         # reset gradient accum, if enabled
         if args.accum_freq > 1:
-            accum_images, accum_texts, accum_features = [], [], {}
+            accum_batches, accum_features = [], {}
 
         # Note: we clamp to 4.6052 = ln(100), as in the original paper.
         with torch.no_grad():

@@ -1,5 +1,6 @@
 """Utilities shared by the task and legacy trainers."""
 import random
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -42,6 +43,26 @@ def postprocess_clip_output(model_out):
         "text_features": model_out[1],
         "logit_scale": model_out[2]
     }
+
+
+class AccumulationRNG:
+    """Replay a cached forward with the same PyTorch random draws, without advancing them twice."""
+
+    def __init__(self, device):
+        # PatchDropout samples on CPU even when the model runs on an accelerator.
+        self.cpu_state = torch.get_rng_state()
+        self.device = torch.device(device)
+        if self.device.type != "cpu":
+            self.device_state = torch.get_device_module(self.device).get_rng_state(self.device)
+
+    @contextmanager
+    def replay(self):
+        devices = [] if self.device.type == "cpu" else [self.device]
+        with torch.random.fork_rng(devices=devices, device_type=self.device.type):
+            torch.set_rng_state(self.cpu_state)
+            if devices:
+                torch.get_device_module(self.device).set_rng_state(self.device_state, self.device)
+            yield
 
 
 def pop_accum_scalars(model_out, is_last_step):

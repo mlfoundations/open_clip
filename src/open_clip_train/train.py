@@ -31,7 +31,7 @@ from open_clip_train.scheduler import get_learning_rate
 from open_clip_train.zero_shot import zero_shot_eval
 from open_clip_train.precision import get_autocast
 from open_clip_train.utils import (
-    AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output,
+    AccumulationRNG, AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output,
     reduce_losses_for_logging, torch_compile_kwargs,
 )
 
@@ -193,11 +193,12 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
         _finish_eager_train_step(task, optimizer, scaler, args)
         return losses, report, task.batch_size(batch), accum_state
 
-    accum_batches, accum_features = accum_state
+    cached_batches, accum_features = accum_state
 
     # First, cache the features without any gradient tracking.
     with torch.no_grad():
         with autocast():
+            rng = AccumulationRNG(args.device)
             model_out = task.trainable_module(**task.model_inputs(batch))
 
             for f in ("logit_scale", "logit_bias"):
@@ -209,11 +210,12 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
                 else:
                     accum_features[key] = [val]
 
-            accum_batches.append(batch)
-            if len(accum_batches) < args.accum_freq:
+            cached_batches.append((batch, rng))
+            if len(cached_batches) < args.accum_freq:
                 # FIXME this makes data time logging unreliable when accumulating
                 return None
 
+            accum_batches = [batch for batch, _ in cached_batches]
             shared_inputs = task.accum_shared_inputs(accum_batches)
 
     # Now, ready to take gradients for the last accum_freq batches.
@@ -224,7 +226,7 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
     loss_scale = 1.0 if loss_scale_fn is None else loss_scale_fn(step_batch_size, len(accum_batches))
     optimizer.zero_grad()
     for j in range(args.accum_freq):
-        batch_j = accum_batches[j]
+        batch_j, rng = cached_batches[j]
 
         # Disable gradient sync for all but the last accumulation step.
         # FSDP2: set_requires_gradient_sync; DDP: no_sync context manager.
@@ -244,7 +246,8 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
         ddp_context = task.trainable_module.no_sync() if use_ddp_no_sync else nullcontext()
         with ddp_context:
             with autocast():
-                model_out = task.trainable_module(**task.model_inputs(batch_j))
+                with rng.replay():
+                    model_out = task.trainable_module(**task.model_inputs(batch_j))
 
                 inputs_no_accum = pop_accum_scalars(model_out, is_last_step)
 
