@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from open_clip.model import CLIP, CustomTextCLIP, convert_to_custom_text_state_dict
-from open_clip.transformer import CustomTransformer, LayerNorm, Transformer
+from open_clip.transformer import CustomTransformer, LayerNorm, TextTransformer, Transformer
 
 
 @pytest.mark.parametrize("intermediates", [False, True])
@@ -30,6 +30,20 @@ def test_clip_bidirectional_pad_mask_matches_text_tower(intermediates):
         else:
             actual = model.encode_text(text)
     torch.testing.assert_close(actual, expected)
+
+
+def test_text_eos_pool_uses_valid_positions():
+    tower = TextTransformer(context_length=5, vocab_size=16, width=16, heads=2, layers=1,
+                            pool_type="eos", eos_id=2, proj_type="none", output_tokens=True).eval()
+    # Skip a masked EOS, fall back after truncation, and take the first of two valid EOS tokens.
+    text = torch.tensor([[1, 2, 3, 2, 0], [1, 4, 5, 2, 0], [1, 2, 3, 2, 0]])
+    valid = torch.tensor([[1, 0, 1, 1, 0], [1, 1, 1, 0, 0], [1, 1, 1, 1, 0]])
+    with torch.no_grad():
+        pooled, tokens = tower(text, attention_mask=valid)
+        expected = tokens[torch.arange(3), [3, 2, 1]]
+        torch.testing.assert_close(pooled, expected)
+        out = tower.forward_intermediates(text, attention_mask=valid)
+        torch.testing.assert_close(out["text_features"], expected)
 
 
 @pytest.mark.parametrize("block_types", [
