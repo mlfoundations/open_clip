@@ -919,6 +919,9 @@ def resize_text_pos_embed(state_dict, model, interpolation: str = 'linear', anti
         old_num_pos -= 1
         num_pos -= 1
 
+    orig_dtype = old_pos_embed.dtype
+    if orig_dtype in (torch.float16, torch.bfloat16):
+        old_pos_embed = old_pos_embed.float()
     old_pos_embed = old_pos_embed.reshape(1, old_num_pos, old_width).permute(0, 2, 1)
     old_pos_embed = F.interpolate(
         old_pos_embed,
@@ -927,7 +930,7 @@ def resize_text_pos_embed(state_dict, model, interpolation: str = 'linear', anti
         antialias=antialias,
         align_corners=False,
     )
-    new_pos_embed = old_pos_embed.permute(0, 2, 1)[0]
+    new_pos_embed = old_pos_embed.permute(0, 2, 1)[0].to(orig_dtype)
     if cls_pos is not None:
         new_pos_embed = torch.cat([new_pos_embed, cls_pos], dim=0)
 
