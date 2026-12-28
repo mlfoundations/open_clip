@@ -453,10 +453,13 @@ def image_transform(
                 train_transform.extend([
                     color_jitter(*aug_cfg.color_jitter, p=aug_cfg.color_jitter_prob)
                 ])
+                aug_cfg_dict.pop('color_jitter')
+                aug_cfg_dict.pop('color_jitter_prob')
             if aug_cfg.gray_scale_prob:
                 train_transform.extend([
                     gray_scale(aug_cfg.gray_scale_prob)
                 ])
+                aug_cfg_dict.pop('gray_scale_prob')
             train_transform.extend([
                 MaybeToTensor(),
                 normalize,
