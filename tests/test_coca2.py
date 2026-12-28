@@ -189,6 +189,20 @@ def test_coca_lock_image_tower_training_step():
     assert any(n.startswith('text_decoder.') for n in changed)
 
 
+def test_coca_rejects_bidirectional_text():
+    with pytest.raises(ValueError, match='bidirectional'):
+        _tiny_coca(no_causal_mask=True)
+
+
+def test_coca_rejects_bidirectional_hf_encoder(tmp_path):
+    transformers = pytest.importorskip('transformers')
+    transformers.RobertaConfig(
+        vocab_size=64, hidden_size=64, intermediate_size=128, num_attention_heads=2, num_hidden_layers=1,
+    ).save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match='bidirectional'):
+        _tiny_coca(hf_model_name=str(tmp_path), hf_model_pretrained=False)
+
+
 @pytest.mark.parametrize('correct_cls_mask', [False, True])
 def test_coca_cls_mask(correct_cls_mask):
     model = _tiny_coca(correct_cls_mask=correct_cls_mask).eval()
