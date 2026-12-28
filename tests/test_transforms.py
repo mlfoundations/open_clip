@@ -1,3 +1,5 @@
+import warnings
+
 import pytest
 import torch
 from PIL import Image
@@ -26,3 +28,19 @@ def test_image_transform_uint8_tensor(kwargs):
     transform = image_transform(32, mean=0.0, std=1.0, **kwargs)
     image = transform(torch.full((3, 48, 48), 255, dtype=torch.uint8))
     assert torch.equal(image, torch.ones(3, 32, 32))
+
+
+@pytest.mark.parametrize("aug_cfg, unused", [
+    (dict(color_jitter=(0.32, 0.32, 0.32, 0.08), color_jitter_prob=0.8, gray_scale_prob=0.2), None),
+    (dict(gray_scale_prob=0.2), None),
+    (dict(color_jitter=(0.32, 0.32, 0.32, 0.08)), "['color_jitter']"),
+    (dict(gray_scale_prob=0.2, re_prob=0.1), "['re_prob']"),
+])
+def test_image_transform_warns_about_unused_aug_cfg_only(aug_cfg, unused):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        image_transform(32, is_train=True, aug_cfg=aug_cfg)
+    messages = [str(w.message) for w in caught if "Unused augmentation cfg" in str(w.message)]
+    assert len(messages) == (unused is not None)
+    if unused is not None:
+        assert f"({unused})" in messages[0]
