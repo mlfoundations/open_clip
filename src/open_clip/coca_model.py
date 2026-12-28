@@ -160,17 +160,6 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
                     "CoCa with a timm vision tower requires vision_cfg.attentional_pool "
                     "'cascade' or 'parallel' (paper pooling); the caption decoder consumes the "
                     "pooled queries, not raw patch tokens.")
-        if getattr(text_cfg, 'text_arch', None) == 'modern' and \
-                getattr(text_cfg, 'attention_mode', None) == 'bidirectional':
-            # The caption decoder consumes the tower's contextualized token embeddings; under
-            # bidirectional attention position i carries future-token information the decoder's
-            # causal mask cannot undo, so the caption loss can copy and generation would mismatch
-            # training. Fail fast rather than train a silently-broken caption objective. (Masked
-            # 'mean' pooling for the contrastive readout works fine over a causal tower.)
-            raise ValueError(
-                "CoCa does not support a bidirectional modern text tower "
-                "(text_cfg.attention_mode='bidirectional'): its token embeddings leak future "
-                "tokens into the caption decoder. Use attention_mode='causal'.")
 
         self.text = _build_text_tower(
             embed_dim=embed_dim,
@@ -179,11 +168,16 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
             cast_dtype=cast_dtype,
         )
 
-        vocab_size = (
-            text_cfg.vocab_size  # for hf models
-            if hasattr(text_cfg, "hf_model_name") and text_cfg.hf_model_name is not None
-            else text_cfg.vocab_size
-        )
+        # The decoder's causal mask cannot undo future-token leakage in the text features.
+        if text_cfg.text_arch == 'modern':
+            bidirectional = text_cfg.attention_mode == 'bidirectional'
+        elif text_cfg.hf_model_name:
+            bidirectional = not getattr(self.text.config, 'is_decoder', False)
+        else:
+            bidirectional = text_cfg.no_causal_mask
+        if bidirectional:
+            raise ValueError(
+                "CoCa requires a causal text tower. A bidirectional tower leaks future tokens into the caption decoder.")
 
         self.visual = _build_vision_tower(
             embed_dim=embed_dim,
@@ -229,7 +223,7 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
             self.attn_pool_contrastive = None
 
         self.text_decoder = _build_text_decoder_tower(
-            vocab_size,
+            self.text.vocab_size,
             multimodal_cfg=multimodal_cfg,
             quick_gelu=quick_gelu,
             cast_dtype=cast_dtype,

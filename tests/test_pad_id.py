@@ -289,28 +289,3 @@ def test_maybe_compute_generative_loss_respects_pad_id():
     mask[:, -3:] = False
     loss_masked = maybe_compute_generative_loss(model_out, texts=texts, text_valid=mask, pad_id=0)
     assert torch.allclose(loss_masked, loss_pad_aware)  # same positions masked here
-
-
-@pytest.mark.skipif(
-    not pytest.importorskip('transformers', reason='transformers required'),
-    reason='transformers required',
-)
-def test_coca_roberta_pad_id():
-    """HF tower: model.pad_id derives from the transformers config pad (roberta=1), and the
-    config's explicit pad_id passes tokenizer validation."""
-    tokenizer = open_clip.get_tokenizer('coca_roberta-ViT-B-32')
-    assert tokenizer.pad_token_id == 1
-    model = open_clip.create_model('coca_roberta-ViT-B-32', pretrained_hf=False)
-    assert model.text.pad_id == 1
-    assert model.pad_id == 1
-
-    args = types.SimpleNamespace(
-        model='coca_roberta-ViT-B-32', distill=False, siglip=False, local_loss=False,
-        gather_with_grad=False, rank=0, world_size=1,
-        coca_caption_loss_weight=1.0, coca_contrastive_loss_weight=1.0,
-        loss_dist_impl=None, horovod=False,
-    )
-    task = open_clip.create_task(args, model=model)
-    assert task.pad_id == 1  # fallback label masking follows the roberta pad id
-    text = torch.tensor([[0, 5, 2, 1]])  # bos, token, eos, pad
-    assert task._caption_labels(text).tolist() == [[5, 2, -100]]

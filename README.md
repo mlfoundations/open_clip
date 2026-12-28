@@ -428,7 +428,10 @@ python -m open_clip_train.main \
 ```
 
 ### Training CoCa:
-Training [CoCa](https://arxiv.org/abs/2205.01917) models is enabled through specifying a CoCa config using the ```--model``` parameter of the training script. Currently available configs are "coca_base", "coca_ViT-B-32", and "coca_roberta-ViT-B-32" (which uses RoBERTa as the text encoder). CoCa configs are different from CLIP configs because they have an additional "multimodal_cfg" component which specifies parameters for the multimodal text decoder. Here's an example from the coca_ViT-B-32 config:
+To train [CoCa](https://arxiv.org/abs/2205.01917), set `--model` to a CoCa config. For new training runs use `coca2_ViT-B-32`, `coca2-moderntext_ViT-B-32`, or `coca2-moderntext-naflex_ViT-B-32`. The released LAION and MSCOCO checkpoints use `coca_ViT-B-32` or `coca_ViT-L-14`.
+
+CoCa requires a causal text tower because the caption decoder consumes its token features. The additional `multimodal_cfg` section configures the decoder. This example comes from `coca_ViT-B-32`.
+
 ```json
 "multimodal_cfg": {
 	"context_length": 76,
@@ -436,7 +439,6 @@ Training [CoCa](https://arxiv.org/abs/2205.01917) models is enabled through spec
 	"width": 512,
 	"heads": 8,
 	"layers": 12,
-	"latent_dim": 512,
 	"attn_pooler_heads": 8
 }
 ```
