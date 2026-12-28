@@ -21,7 +21,6 @@ import torch
 
 # https://stackoverflow.com/q/62691279
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-_nltk_init = False
 
 DEFAULT_CONTEXT_LENGTH = 77  # default context length for OpenAI CLIP
 
@@ -558,18 +557,11 @@ def syntax_mask_tokenize(
         add_special_tokens: bool = True,
         output_mask: bool = False,
 ) -> Union[torch.LongTensor, Tuple[torch.LongTensor, torch.Tensor]]:
-    """ Returns the tokenized representation of given input string(s).
-    Apply syntax masking before tokenize.
-    """
+    """Apply syntax masking before tokenization. See docs/clipa.md for NLTK data setup."""
+    import nltk
+
     if isinstance(texts, str):
         texts = [texts]
-    import nltk
-    global _nltk_init
-    if not _nltk_init:
-        # run them for the first time
-        nltk.download('punkt')
-        nltk.download('averaged_perceptron_tagger')
-        _nltk_init = True
 
     def get_order(x):
         if x.startswith('NN'):

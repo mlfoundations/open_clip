@@ -60,18 +60,18 @@ For example, to use `syntax mask`, add this to the `"text_cfg"` of the model con
 
 ## Installation
 
-The installation is really the same as `open_clip`, except for the usage of Natural Language Toolkit (NLTK) in `syntax mask` of text token length reduction.
-Please follow the [official doc](https://www.nltk.org/) to install NLTK.
+Only `"reduction_mask": "syntax"` requires NLTK. It uses English tokenization and part-of-speech tagging.
+Install NLTK and download the data once before starting training. OpenCLIP does not download data at runtime.
 
-Note that the the usage of NLTK brings two constraints:
-* Because certain functions like `nltk.pos_tag` from NLTK only support English and Russian for now, the `syntax mask` only works for English. 
-we have not tested it on Russian or any other language. Theoretically, it should work the same, given a proper language processing toolkit for other languages.
-If you still want to apply `syntax mask` on other languages, try finding the right toolkit. Otherwise, use other text token length reduction strategies
-* some modules of NLTK like `punkt` or `averaged_perceptron_tagger` need to be downloaded first before using NLTK.
-We have included the downloading code in `tokenizer.py`, but this might cause trouble in certain cases.
-You may want to manually download those modules first, by `nltk.download('punkt')` and `nltk.download('averaged_perceptron_tagger')`,
-and then setup the environmental variable before running the script `export NLTK_DATA=cache`. 
-Note that this is a one-time effort. Remember to comment out those `nltk.download` lines in `tokenizer.py` afterwards.
+```bash
+python -m pip install "nltk>=3.9"
+python -m nltk.downloader punkt_tab averaged_perceptron_tagger_eng
+```
+
+For an existing NLTK 3.8.1 or earlier installation, use `punkt` and `averaged_perceptron_tagger` instead.
+
+For offline or distributed training, make the [NLTK data directory](https://www.nltk.org/data.html) available
+to every worker. If you download to a custom directory with `-d`, set `NLTK_DATA` to that directory.
 
 ## Training
 We provide example scripts to reproduce our CLIPA results on an A100 eight-GPU machine under path `docs/script_examples/clipa`.
