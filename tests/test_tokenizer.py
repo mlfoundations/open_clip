@@ -23,6 +23,25 @@ def test_tokenizer_special_token_defaults(tokenizer_cls):
         assert params["stop_at_eos"].default is True
 
 
+def test_mixed_length_padding_keeps_real_fill_ids():
+    from open_clip.tokenizer import _pad_token_sequences
+
+    rows = [[], [7, 0], [1, 2, 3]]
+    tokens, mask = _pad_token_sequences(rows, 3, pad_token_id=7, output_mask=True)
+    assert tokens.dtype == torch.long
+    assert mask.dtype == torch.bool
+    assert tokens.tolist() == [[7, 7, 7], [7, 0, 7], [1, 2, 3]]
+    assert mask.tolist() == [[False] * 3, [True, True, False], [True] * 3]
+    assert torch.equal(_pad_token_sequences(rows, 3, pad_token_id=7), tokens)
+
+
+def test_empty_token_batch_retains_context_width():
+    from open_clip.tokenizer import _pad_token_sequences
+
+    tokens, mask = _pad_token_sequences([], 7, output_mask=True)
+    assert tokens.shape == mask.shape == (0, 7)
+
+
 def test_simple_tokenizer_special_token_controls():
     tokenizer = SimpleTokenizer(context_length=8)
     body = tokenizer.encode("hello")

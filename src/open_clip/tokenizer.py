@@ -135,13 +135,15 @@ def _pad_token_sequences(
         pad_token_id: int = 0,
         output_mask: bool = False,
 ) -> TokenizerOutput:
-    result = torch.full((len(all_tokens), context_length), pad_token_id, dtype=torch.long)
-    mask = torch.zeros_like(result, dtype=torch.bool) if output_mask else None
+    # Pack the Python lists on the host, then convert once per batch.
+    result = np.full((len(all_tokens), context_length), pad_token_id, dtype=np.int64)
+    mask = np.zeros_like(result, dtype=np.bool_) if output_mask else None
     for i, tokens in enumerate(all_tokens):
-        result[i, :len(tokens)] = torch.tensor(tokens, dtype=torch.long)
+        result[i, :len(tokens)] = tokens
         if mask is not None:
             mask[i, :len(tokens)] = True
-    return (result, mask) if mask is not None else result
+    tokens_tensor = torch.as_tensor(result)
+    return (tokens_tensor, torch.as_tensor(mask)) if mask is not None else tokens_tensor
 
 
 @lru_cache()
