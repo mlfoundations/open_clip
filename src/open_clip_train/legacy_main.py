@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import logging
 import os
@@ -33,7 +34,8 @@ from open_clip_train.logger import setup_logging
 from open_clip_train.params import parse_args, apply_model_traits
 from open_clip_train.utils import random_seed
 from open_clip_train.file_utils import (
-    copy_codebase, get_latest_checkpoint as _get_latest_checkpoint, pt_load, start_sync_process, remote_sync,
+    copy_codebase, finish_remote_sync, get_latest_checkpoint as _get_latest_checkpoint, pt_load, start_sync_process,
+    remote_sync,
 )
 from open_clip_train.scheduler import cosine_lr, const_lr, const_lr_cooldown
 from open_clip_train.legacy_train import train_one_epoch, evaluate
@@ -47,6 +49,12 @@ def get_latest_checkpoint(path: str, remote: bool):
 
 
 def main(args):
+    # Callbacks also run when training or evaluation raises.
+    with contextlib.ExitStack() as on_exit:
+        return _main(args, on_exit)
+
+
+def _main(args, on_exit):
     args = parse_args(args)
     if args.text_lr is not None or args.image_lr is not None or args.audio_lr is not None:
         raise NotImplementedError("--text-lr, --image-lr, and --audio-lr are only supported by open_clip_train.main.")
@@ -148,7 +156,6 @@ def main(args):
         copy_codebase(args)
 
     # start the sync proces if remote-sync is not None
-    remote_sync_process = None
     if is_master(args) and args.remote_sync is not None:
         # first make sure it works
         result = remote_sync(
@@ -169,6 +176,13 @@ def main(args):
             args.remote_sync_protocol
         )
         remote_sync_process.start()
+        on_exit.callback(
+            finish_remote_sync,
+            remote_sync_process,
+            os.path.join(args.logs, args.name),
+            os.path.join(args.remote_sync, args.name),
+            args.remote_sync_protocol,
+        )
 
     if args.precision == 'fp16':
         logging.warning(
@@ -536,20 +550,6 @@ def main(args):
 
     if args.wandb and is_master(args):
         wandb.finish()
-
-    # run a final sync.
-    if remote_sync_process is not None:
-        logging.info('Final remote sync.')
-        remote_sync_process.terminate()
-        result = remote_sync(
-            os.path.join(args.logs, args.name),
-            os.path.join(args.remote_sync, args.name),
-            args.remote_sync_protocol
-        )
-        if result:
-            logging.info('Final remote sync successful.')
-        else:
-            logging.info('Final remote sync failed.')
 
 
 if __name__ == "__main__":
