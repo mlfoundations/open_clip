@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import safetensors.torch
 import torch
@@ -7,13 +9,50 @@ from open_clip import CLIP, load_checkpoint
 from open_clip.factory import load_state_dict
 
 
+def _tiny_clip_cfg():
+    return {
+        'embed_dim': 16,
+        'vision_cfg': {'image_size': 32, 'patch_size': 8, 'width': 32, 'layers': 1, 'head_width': 16},
+        'text_cfg': {'context_length': 8, 'vocab_size': 64, 'width': 32, 'heads': 2, 'layers': 1},
+    }
+
+
 def _tiny_clip(init_logit_bias=None):
-    return CLIP(
-        embed_dim=16,
-        vision_cfg=dict(image_size=32, patch_size=8, width=32, layers=1, head_width=16),
-        text_cfg=dict(context_length=8, vocab_size=64, width=32, heads=2, layers=1),
-        init_logit_bias=init_logit_bias,
-    )
+    return CLIP(**_tiny_clip_cfg(), init_logit_bias=init_logit_bias)
+
+
+@pytest.mark.parametrize('source', ['tag', 'hf-hub'])
+@pytest.mark.parametrize('load_weights', [False, True])
+def test_create_model_downloads_only_requested_weights(tmp_path, monkeypatch, source, load_weights):
+    from open_clip import factory, pretrained
+
+    model_cfg = _tiny_clip_cfg()
+    preprocess_cfg = {'resize_mode': 'squash'}
+    config_path = tmp_path / 'open_clip_config.json'
+    config_path.write_text(json.dumps({'model_cfg': model_cfg, 'preprocess_cfg': preprocess_cfg}))
+    checkpoint = tmp_path / 'tiny.pt'
+    weights = _tiny_clip().state_dict()
+    torch.save(weights, checkpoint)
+    weight_requests = []
+
+    def download(repo_id, filename, **kwargs):
+        if filename == config_path.name:
+            return str(config_path)
+        weight_requests.append(filename)
+        return str(checkpoint)
+
+    monkeypatch.setattr(pretrained, 'hf_hub_download', download)
+    if source == 'tag':
+        monkeypatch.setitem(factory._MODEL_CONFIGS, 'tiny', model_cfg)
+        monkeypatch.setitem(pretrained._PRETRAINED, 'tiny', {'test': {'hf_hub': 'org/tiny/', **preprocess_cfg}})
+        model = open_clip.create_model('tiny', pretrained='test', load_weights=load_weights)
+    else:
+        model = open_clip.create_model('hf-hub:org/tiny', load_weights=load_weights)
+
+    assert open_clip.get_model_preprocess_cfg(model)['resize_mode'] == 'squash'
+    assert len(weight_requests) == int(load_weights)
+    if load_weights:
+        torch.testing.assert_close(model.visual.proj, weights['visual.proj'])
 
 
 @pytest.mark.parametrize('model_name', ['naflexgenlip_test', 'naflexgenlap_test_1d'])
