@@ -365,7 +365,8 @@ def create_model(
     Args:
         model_name: Model identifier, potentially with schema ('hf-hub:', 'local-dir:').
         pretrained: Source for CLIP weights (tag or file path) ONLY if model_name has no schema.
-        load_weights: Load the resolved pretrained weights if True, otherwise random init or tower overrides only.
+        load_weights: Download and load the full checkpoint if True. If False, still resolve the model and
+            preprocessing config and honor separate tower weight options.
         precision: Model precision ('fp32', 'fp16', 'bf16', ...).
         device: Device ('cpu', 'cuda', ...).
         force_quick_gelu: Force use of QuickGELU activation in model config.
@@ -459,13 +460,13 @@ def create_model(
             model_cfg = hf_config['model_cfg']
             preprocess_cfg = merge_preprocess_dict(preprocess_cfg, hf_config.get('preprocess_cfg', {}))
             _logger.info(f"Loaded model config from HF Hub: {model_id}")
-            # Attempt find default weights file from the Hub repo
-            try:
-                checkpoint_path = download_pretrained_from_hf(model_id, cache_dir=cache_dir)
-                _logger.info(f"Found default weights file on HF Hub: {checkpoint_path}")
-            except Exception as e_weights:
-                # Log warning if weights download fails, but proceed (might only need config)
-                _logger.warning(f"Could not find/download default weights on HF Hub for {model_id}: {e_weights}")
+            if load_weights:
+                try:
+                    checkpoint_path = download_pretrained_from_hf(model_id, cache_dir=cache_dir)
+                    _logger.info(f"Found default weights file on HF Hub: {checkpoint_path}")
+                except Exception as e_weights:
+                    # Log warning if weights download fails, but proceed (might only need config)
+                    _logger.warning(f"Could not find/download default weights on HF Hub for {model_id}: {e_weights}")
         except Exception as e_config:
             # Handle errors during config fetching from HF Hub
             raise RuntimeError(f"Failed initial config/weights load from HF Hub {model_id}: {e_config}") from e_config
@@ -489,14 +490,13 @@ def create_model(
             # Check if `pretrained` is a known tag
             pretrained_cfg_for_tag = get_pretrained_cfg(model_name_cleaned, pretrained)
             if pretrained_cfg_for_tag:
-                try:
-                    # Download weights associated with the tag
-                    checkpoint_path = download_pretrained(pretrained_cfg_for_tag, cache_dir=cache_dir)
-                    preprocess_cfg = merge_preprocess_dict(preprocess_cfg, pretrained_cfg_for_tag)
-                    # QuickGELU compatibility check will happen in after force overrides
-                except Exception as e:
-                    _logger.error(f"Failed to download weights for tag '{pretrained}': {e}")
-                    raise RuntimeError(f"Failed to download weights for tag '{pretrained}': {e}")
+                preprocess_cfg = merge_preprocess_dict(preprocess_cfg, pretrained_cfg_for_tag)
+                if load_weights:
+                    try:
+                        checkpoint_path = download_pretrained(pretrained_cfg_for_tag, cache_dir=cache_dir)
+                    except Exception as e:
+                        _logger.error(f"Failed to download weights for tag '{pretrained}': {e}")
+                        raise RuntimeError(f"Failed to download weights for tag '{pretrained}': {e}")
             elif os.path.isfile(pretrained):
                 # Handle pretrained file path
                 _logger.info(f"`pretrained` specifies file path: {pretrained}")
@@ -1305,7 +1305,8 @@ def create_model_and_transforms(
     Args:
         model_name: Model identifier, potentially with schema ('hf-hub:', 'local-dir:').
         pretrained: Source for CLIP weights (tag or file path) ONLY if model_name has no schema.
-        load_weights: Load the resolved pretrained weights if True, otherwise random init or tower overrides only.
+        load_weights: Download and load the full checkpoint if True. If False, still resolve the model and
+            preprocessing config and honor separate tower weight options.
         precision: Model precision ('fp32', 'fp16', 'bf16', ...).
         device: Device ('cpu', 'cuda', ...).
         force_quick_gelu: Force use of QuickGELU activation in model config.
