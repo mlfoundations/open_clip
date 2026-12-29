@@ -153,6 +153,20 @@ class ClipLoss(nn.Module):
         return {"contrastive_loss": total_loss} if output_dict else total_loss
 
 
+class _CaptionCrossEntropyLoss(nn.CrossEntropyLoss):
+    """Keep the model's token precision but reduce low-precision losses in fp32."""
+
+    def forward(self, input, target):
+        if (input.dtype not in (torch.float16, torch.bfloat16) or self.reduction != "mean"
+                or self.weight is not None or target.is_floating_point()):
+            return super().forward(input, target)
+
+        # The sum or the valid-token count can overflow before a scalar cast.
+        per_token = F.cross_entropy(
+            input, target, ignore_index=self.ignore_index, reduction="none", label_smoothing=self.label_smoothing)
+        return per_token.float().sum() / target.ne(self.ignore_index).sum().clamp(min=1)
+
+
 class CoCaLoss(ClipLoss):
     def __init__(
             self,
@@ -191,7 +205,7 @@ class CoCaLoss(ClipLoss):
         self.compute_dtype = resolve_caption_loss_dtype(compute_dtype)
         # Public module used by the logits path when z-loss is disabled, so replacing it
         # (e.g. label smoothing) keeps working in either loss-compute mode.
-        self.caption_loss = nn.CrossEntropyLoss(ignore_index=-100)
+        self.caption_loss = _CaptionCrossEntropyLoss(ignore_index=-100)
 
     def forward(
             self,

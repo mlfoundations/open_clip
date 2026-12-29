@@ -384,6 +384,28 @@ def test_coca_loss_module_replacement_honored(compute_mode):
     torch.testing.assert_close(smoothed['caption_loss'], expected)
 
 
+@pytest.mark.parametrize("dtype,batch_size,vocab_size", [
+    (torch.float16, 1024, 4),
+    (torch.bfloat16, 256, 64),
+])
+def test_coca_caption_loss_reduces_in_float32(dtype, batch_size, vocab_size):
+    """A low-precision mean can overflow or drift even with uniform token probabilities."""
+    from open_clip.loss import CoCaLoss
+
+    logits = torch.zeros(batch_size, 65, vocab_size, dtype=dtype, requires_grad=True)
+    labels = torch.ones(batch_size, 65, dtype=torch.long)
+    labels[:, -1] = -100
+    features = torch.ones(batch_size, 1)
+    loss_fn = CoCaLoss(caption_loss_weight=1.0, clip_loss_weight=0.0, pad_id=None, compute_dtype="model")
+    _, actual = loss_fn(features, features, logits=logits, labels=labels, logit_scale=torch.tensor(1.0))
+
+    expected, _ = caption_cross_entropy(logits, labels, compute_dtype="model")
+    torch.testing.assert_close(actual, expected)
+    actual_grad, = torch.autograd.grad(actual, logits)
+    expected_grad, = torch.autograd.grad(expected, logits)
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-2, atol=0)
+
+
 def test_coca_loss_dual_mode():
     """CoCaLoss accepts either (logits, labels) or precomputed caption CE/z components."""
     from open_clip.loss import CoCaLoss
