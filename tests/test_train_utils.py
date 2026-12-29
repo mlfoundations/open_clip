@@ -13,6 +13,7 @@ from open_clip.task import CLIPTask, unwrap_model
 from open_clip_train import file_utils, legacy_main, legacy_train, main, train
 from open_clip_train.audio_data import AudioCaptionTokenizer
 from open_clip_train.params import parse_args
+from open_clip_train.scheduler import cosine_lr
 from util_test import VariableTokenizer, create_tiny_model
 
 
@@ -88,6 +89,31 @@ def test_train_logging_intervals(trainer, console, metrics, console_count, metri
 
     assert sum(line.startswith("Train Epoch:") for line in caplog.messages) == console_count
     assert logged_steps == metric_steps
+
+
+@pytest.mark.parametrize("trainer", [train, legacy_train])
+def test_incomplete_accumulation_window_does_not_advance_schedule(trainer):
+    args = parse_args(["--device", "cpu", "--precision", "fp32", "--batch-size", "2", "--accum-freq", "2"])
+    args.rank, args.world_size, args.distill, args.wandb = 0, 1, False, False
+    model = create_tiny_model()
+    task = CLIPTask(model, verbose=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.)
+
+    class Loader(list):
+        num_batches = 3
+        num_samples = 6
+
+    loader = Loader([task.create_dummy_batch(batch_size=2)] * Loader.num_batches)
+    data = {"train": SimpleNamespace(dataloader=loader, set_epoch=lambda epoch: None)}
+    # One full window, all warmup. Scheduling the leftover batch enters a zero-length cosine decay.
+    scheduler = cosine_lr(optimizer, base_lr=0.01, warmup_length=1, steps=1)
+    if trainer is train:
+        state = train.TrainState(task=task, optimizer=optimizer, scheduler=scheduler)
+        train.train_one_epoch(state, data, args)
+        assert (state.global_step, state.samples_seen) == (1, 4)
+    else:
+        legacy_train.train_one_epoch(model, data, task.loss, 0, optimizer, None, scheduler, None, args)
+    assert optimizer.param_groups[0]["lr"] == 0.01
 
 
 def test_checkpoint_selection_preserves_legacy_sharded_exclusion(tmp_path):

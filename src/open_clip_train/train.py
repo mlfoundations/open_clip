@@ -355,6 +355,9 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
     prev_metric_samples = state.samples_seen
     for i, batch in enumerate(dataloader):
         i_accum = i // args.accum_freq
+        # A trailing partial window never steps the optimizer. Skip it before scheduling or caching features.
+        if args.accum_freq > 1 and i_accum >= num_batches_per_epoch:
+            break
         step = num_batches_per_epoch * epoch + i_accum
 
         if not args.skip_scheduler:
