@@ -932,11 +932,12 @@ def get_wds_dataset(
     image_key = getattr(args, 'image_key', DEFAULT_IMAGE_KEY) or DEFAULT_IMAGE_KEY
     text_key = getattr(args, 'text_key', 'txt') or 'txt'
     json_text_key = getattr(args, 'json_text_key', None)
+    valid_sample = FilterValidSample(text_key=text_key, json_text_key=json_text_key or None, image_key=image_key)
     if json_text_key:
         # Read the caption from a field of each sample's .json (datasets without a text member, e.g. monet).
         pipeline.extend([
-            wds.select(FilterValidSample(json_text_key=json_text_key, image_key=image_key)),
-            wds.rename(image=image_key, text="json", keep=False),
+            wds.select(valid_sample),
+            wds.rename(image=valid_sample.image_keys, text="json", keep=False),
             wds.map_dict(
                 text=JsonCaptionExtractor(json_text_key, sample_probs=getattr(args, 'json_text_key_probs', None)),
                 handler=log_and_continue,  # parses raw bytes itself
@@ -947,8 +948,8 @@ def get_wds_dataset(
         # Read the caption from a tar member (default 'txt'; --text-key allows alternatives like 'txt;caption').
         # Plain-text members only (TokenizeText utf-8 decodes the raw bytes); json captions use --json-text-key.
         pipeline.extend([
-            wds.select(FilterValidSample(text_key=text_key, image_key=image_key)),
-            wds.rename(image=image_key, text=text_key, keep=False),
+            wds.select(valid_sample),
+            wds.rename(image=valid_sample.image_keys, text=valid_sample.text_keys, keep=False),
             wds.select(FilterNonEmptyText()),
         ])
     image_max_pixels = getattr(args, 'max_image_pixels', 0) or None  # 0 -> None (no cap; high-res runs)

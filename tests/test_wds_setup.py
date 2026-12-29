@@ -71,6 +71,15 @@ def test_evaluation_without_size_exhausts_partial_batch(pipeline):
     assert [len(b["text"]) for b in info.dataloader] == [2, 2, 2, 1]
 
 
+@pytest.mark.parametrize("pipeline", ["image", "legacy_image"], indirect=True)
+def test_image_loader_strips_spaces_around_member_keys(pipeline):
+    args = pipeline.args[0]
+    args.image_key = "jpg; png"
+    args.text_key = "caption; txt"
+    info = pipeline(is_train=False)
+    assert [len(b["text"]) for b in info.dataloader] == [2, 2, 2, 1]
+
+
 @pytest.mark.parametrize("floor,batches,samples,per_worker", [(False, 6, 24, 2), (True, 3, 12, 1)])
 def test_epoch_rounding_accounts_for_workers_and_ranks(floor, batches, samples, per_worker):
     args = parse_args([])
