@@ -28,6 +28,8 @@ from torch.utils.data.distributed import DistributedSampler
 from webdataset.filters import _shuffle, pipelinefilter, reraise_exception
 from webdataset.tariterators import base_plus_ext, url_opener, tar_file_expander, valid_sample
 
+from open_clip.utils import to_2tuple
+
 if TYPE_CHECKING:
     from open_clip.tokenizer import Tokenizer
 
@@ -1191,7 +1193,8 @@ class SyntheticDataset(Dataset):
 def get_synthetic_dataset(
         args, preprocess_fn, is_train, epoch=0, tokenizer=None, naflex_data_config=None, model_traits=None,
 ):
-    image_size = preprocess_fn.transforms[0].size
+    # The default square eval transform uses a scalar Resize size, but PIL needs a pair.
+    image_size = to_2tuple(preprocess_fn.transforms[0].size)
     _, variable_text = resolve_text_layout(args, model_traits)
     collate_fn = (
         partial(
