@@ -544,8 +544,9 @@ def pytorch_worker_seed(increment=0):
             # space out seed increments so they can't overlap across workers in different iterations
             seed += increment * max(1, worker_info.num_workers)
         return seed
-    # fallback to wds rank based seed
-    return wds.utils.pytorch_worker_seed()
+    # With --workers 0 WebDataset seeds by rank only. Put the epoch in the
+    # high bits so epoch zero is unchanged and later epochs don't reuse another rank's seed.
+    return wds.utils.pytorch_worker_seed() + (increment << 32)
 
 
 _SHARD_SHUFFLE_SIZE = 2000

@@ -81,6 +81,20 @@ def test_epoch_rounding_accounts_for_workers_and_ranks(floor, batches, samples, 
     assert dataset.nsamples == per_worker
 
 
+def test_resampled_shards_without_workers_use_epoch():
+    # With --workers 0 the caller iterates the sampler in the main process.
+    epoch = data.SharedEpoch()
+    shards = data.ResampledShards2(
+        [f"{i}.tar" for i in range(16)], nshards=32, deterministic=True, epoch=epoch,
+    )
+
+    first = list(shards)
+    epoch.set_value(1)
+    assert list(shards) != first
+    epoch.set_value(0)
+    assert list(shards) == first
+
+
 def test_empty_worker_pass_raises_instead_of_looping():
     import pickle
 
