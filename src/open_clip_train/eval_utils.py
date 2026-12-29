@@ -80,6 +80,9 @@ def text_valid_mask(texts, text_valid=None, pad_id=0):
     return text_valid.bool() if text_valid is not None else texts != pad_id
 
 
+_MAX_CAPTION_LOGITS = 16 * 1024 * 1024  # 64 MiB per fp32 buffer
+
+
 def maybe_compute_generative_loss(model_out, texts=None, text_valid=None, pad_id=0):
     """Next-token validation CE over valid targets."""
     if 'logits' in model_out and texts is not None:
@@ -87,7 +90,15 @@ def maybe_compute_generative_loss(model_out, texts=None, text_valid=None, pad_id
         labels = texts[:, 1:]
         valid = text_valid_mask(texts, text_valid, pad_id)[:, 1:]
         labels = labels.masked_fill(~valid, -100)
-        return F.cross_entropy(logits.float().permute(0, 2, 1), labels, ignore_index=-100)
+        # Bound the fp32 logits and log-softmax buffers to one slice of
+        # the batch. Keep vocabulary contiguous for the 2D CE kernel.
+        batch_size = max(1, _MAX_CAPTION_LOGITS // max(1, logits.shape[1] * logits.shape[2]))
+        loss = logits.new_zeros((), dtype=torch.float32)
+        for chunk, targets in zip(logits.split(batch_size), labels.split(batch_size)):
+            loss += F.cross_entropy(
+                chunk.flatten(0, 1).float(), targets.flatten(), ignore_index=-100, reduction="sum",
+            )
+        return loss / labels.ne(-100).sum()
 
 
 def log_eval_metrics(metrics, data, epoch, args, logger, tb_writer=None, backend=None):
