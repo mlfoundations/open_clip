@@ -363,7 +363,8 @@ def build_generation_config(
             num_beam_groups = 1
         gen_kwargs.update(num_beams=num_beams, num_beam_groups=num_beam_groups)
     elif generation_type == "top_p":
-        gen_kwargs.update(do_sample=True, top_p=top_p, temperature=temperature)
+        # Avoid HF's default top-k filter truncating the distribution before top-p.
+        gen_kwargs.update(do_sample=True, top_p=top_p, top_k=0, temperature=temperature)
     elif generation_type == "top_k":
         gen_kwargs.update(do_sample=True, top_k=top_k, temperature=temperature)
     else:
@@ -493,6 +494,9 @@ def generate_multimodal(
                 bos_token_id=sot_token_id,
             )
             generate_kwargs = dict(image_embs=image_embs)
+            if generation_config.max_new_tokens is None and target_len == wrapper.generation_config.max_length:
+                # Transformers 4.x treats a config-only max_length of 20 as 20 new tokens.
+                generate_kwargs['max_length'] = target_len
             if context_valid is not None:
                 # passed as a model kwarg (not a closure) so HF beam search expands it
                 # alongside image_embs via _expand_inputs_for_generation
