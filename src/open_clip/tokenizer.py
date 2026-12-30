@@ -3,6 +3,7 @@
 Copied from https://github.com/openai/CLIP. Originally MIT License, Copyright (c) 2021 OpenAI.
 """
 import gzip
+import heapq
 import html
 import base64
 import json
@@ -23,6 +24,7 @@ import torch
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 DEFAULT_CONTEXT_LENGTH = 77  # default context length for OpenAI CLIP
+MAX_CACHED_WORDS = 2 ** 16  # words that SimpleTokenizer keeps the BPE of, before it starts over
 
 TokenizerInput = Union[str, Sequence[str]]
 TokenIds = Union[Sequence[int], np.ndarray, torch.Tensor]
@@ -172,18 +174,6 @@ def bytes_to_unicode():
     return dict(zip(bs, cs))
 
 
-def get_pairs(word):
-    """Return set of symbol pairs in a word.
-    Word is represented as tuple of symbols (symbols being variable-length strings).
-    """
-    pairs = set()
-    prev_char = word[0]
-    for char in word[1:]:
-        pairs.add((prev_char, char))
-        prev_char = char
-    return pairs
-
-
 def basic_clean(text):
     text = ftfy.fix_text(text)
     text = html.unescape(html.unescape(text))
@@ -289,6 +279,7 @@ class SimpleTokenizer(object):
         if clean == 'lower':
             for t in special_tokens:
                 self.cache.setdefault(t.lower(), t)
+        self.word_cache = {}
         special = "|".join(re.escape(t) for t in special_tokens)
         self.pat = re.compile(
             special + r"""|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+""",
@@ -308,43 +299,50 @@ class SimpleTokenizer(object):
     def bpe(self, token):
         if token in self.cache:
             return self.cache[token]
-        word = tuple(token[:-1]) + ( token[-1] + '</w>',)
-        pairs = get_pairs(word)
-
-        if not pairs:
-            return token+'</w>'
-
-        while True:
-            bigram = min(pairs, key = lambda pair: self.bpe_ranks.get(pair, float('inf')))
-            if bigram not in self.bpe_ranks:
-                break
-            first, second = bigram
-            new_word = []
-            i = 0
-            while i < len(word):
-                try:
-                    j = word.index(first, i)
-                    new_word.extend(word[i:j])
-                    i = j
-                except Exception:
-                    new_word.extend(word[i:])
-                    break
-
-                if word[i] == first and i < len(word)-1 and word[i+1] == second:
-                    new_word.append(first+second)
-                    i += 2
-                else:
-                    new_word.append(word[i])
-                    i += 1
-            new_word = tuple(new_word)
-            word = new_word
-            if len(word) == 1:
-                break
-            else:
-                pairs = get_pairs(word)
-        word = ' '.join(word)
-        self.cache[token] = word
+        if token in self.word_cache:
+            return self.word_cache[token]
+        word = self._merge_word(token)
+        if len(self.word_cache) >= MAX_CACHED_WORDS:
+            self.word_cache.clear()
+        self.word_cache[token] = word
         return word
+
+    def _merge_word(self, token):
+        """ Apply the BPE merges to a word, lowest rank first and then left to right.
+
+        Merged symbols form a linked list and the possible merges are kept in a heap, so that a merge does not need
+        to look at the whole word again. A word can be long, e.g. a sentence in a language written without spaces.
+        """
+        symbols = list(token[:-1]) + [token[-1] + '</w>']
+        end = len(symbols)
+        prev_idx = list(range(-1, end - 1))
+        next_idx = list(range(1, end + 1))
+        ranks = self.bpe_ranks
+        heap = [(ranks[pair], i) for i, pair in enumerate(zip(symbols, symbols[1:])) if pair in ranks]
+        heapq.heapify(heap)
+
+        while heap:
+            rank, i = heapq.heappop(heap)
+            j = next_idx[i]
+            # skip entries for symbols that an earlier merge has changed or removed
+            if symbols[i] is None or j == end or ranks.get((symbols[i], symbols[j])) != rank:
+                continue
+
+            symbols[i] += symbols[j]
+            symbols[j] = None
+            j = next_idx[i] = next_idx[j]
+            if j < end:
+                prev_idx[j] = i
+                pair = (symbols[i], symbols[j])
+                if pair in ranks:
+                    heapq.heappush(heap, (ranks[pair], i))
+            h = prev_idx[i]
+            if h >= 0:
+                pair = (symbols[h], symbols[i])
+                if pair in ranks:
+                    heapq.heappush(heap, (ranks[pair], h))
+
+        return ' '.join(symbol for symbol in symbols if symbol is not None)
 
     def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
         bpe_tokens = []

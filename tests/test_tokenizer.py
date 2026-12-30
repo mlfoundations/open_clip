@@ -1,4 +1,5 @@
 import inspect
+import random
 
 import pytest
 import torch
@@ -77,6 +78,48 @@ def test_simple_tokenizer_body_only_reduction_mask(reduction_mask):
     assert valid.all()
     assert tokenizer.sot_token_id not in tokens
     assert tokenizer.eot_token_id not in tokens
+
+
+def _reference_bpe(token, ranks):
+    # the textbook algorithm: merge every occurrence of the lowest ranked pair, until no pair can be merged
+    word = [*token[:-1], token[-1] + "</w>"]
+    while len(word) > 1:
+        pair = min(zip(word, word[1:]), key=lambda p: ranks.get(p, float("inf")))
+        if pair not in ranks:
+            break
+        merged = []
+        for symbol in word:
+            if merged and (merged[-1], symbol) == pair:
+                merged[-1] += symbol
+            else:
+                merged.append(symbol)
+        word = merged
+    return " ".join(word)
+
+
+@pytest.mark.parametrize(
+    "alphabet",
+    ["ab", "aeinorst", "abcdefghijklmnopqrstuvwxyz", "的一是不了在人有我他", "のはにをたがでてとし", "กานรเอทสมย", "😀🎉❤️"],
+)
+def test_simple_tokenizer_bpe_matches_reference(alphabet):
+    tokenizer = SimpleTokenizer()
+    rng = random.Random(0)
+    for length in [1, 2, 3, 4, 5, 8, 13, 40, 100] * 5:
+        text = "".join(rng.choices(alphabet, k=length))
+        token = "".join(tokenizer.byte_encoder[b] for b in text.encode("utf-8"))
+        assert tokenizer.bpe(token) == _reference_bpe(token, tokenizer.bpe_ranks)
+
+
+def test_simple_tokenizer_word_cache_is_bounded(monkeypatch):
+    monkeypatch.setattr("open_clip.tokenizer.MAX_CACHED_WORDS", 10)
+    tokenizer = SimpleTokenizer()
+    words = [f"{a}{b}" for a in "abcdef" for b in "uvwxyz"]
+    expected = [tokenizer.encode(word) for word in words]
+
+    assert len(tokenizer.word_cache) <= 10
+    assert [tokenizer.encode(word) for word in words] == expected
+    # special tokens are never dropped
+    assert tokenizer.encode("<end_of_text>") == [tokenizer.eot_token_id]
 
 
 def test_tiktoken_special_token_controls():
