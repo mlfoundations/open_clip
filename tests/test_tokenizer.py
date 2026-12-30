@@ -64,6 +64,29 @@ def test_simple_tokenizer_additional_special_tokens_uppercase():
     assert tokenizer.encode("a [MASK] b") == [*base.encode("a"), tokenizer.encoder["[MASK]"], *base.encode("b")]
 
 
+@pytest.mark.parametrize("special", ["<图像>", "<CAFÉ>", "<image token>", "<x</w>y>"])
+def test_simple_tokenizer_literal_special_tokens(special):
+    tokenizer = SimpleTokenizer(additional_special_tokens=[special])
+    special_id = tokenizer.encoder[special]
+    tokens = [*tokenizer.encode("a"), special_id, *tokenizer.encode("b")]
+
+    assert tokenizer.encode(f"a {special} b") == tokens
+    assert tokenizer.decode(tokens) == f"a {special}b "
+    assert tokenizer.decode(tokens, skip_special_tokens=True) == "a b "
+
+
+def test_special_token_does_not_replace_a_bpe_byte():
+    # The first UTF-8 byte of 雨 is 0xe9, represented by é in the BPE vocabulary.
+    base = SimpleTokenizer()
+    tokenizer = SimpleTokenizer(additional_special_tokens=["é"])
+    special_id = tokenizer.encoder["é"]
+    assert tokenizer.encode("é") == [special_id]
+    tokens = tokenizer.encode("雨")
+    assert tokens == base.encode("雨")
+    assert tokenizer.decode(tokens) == tokenizer.decode(tokens, skip_special_tokens=True) == "雨 "
+    assert special_id < tokenizer.vocab_size
+
+
 @pytest.mark.parametrize("reduction_mask", ["simple", "random", "shuffle"])
 def test_simple_tokenizer_body_only_reduction_mask(reduction_mask):
     tokenizer = SimpleTokenizer(context_length=4, reduction_mask=reduction_mask)

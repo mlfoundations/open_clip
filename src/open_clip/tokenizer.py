@@ -281,20 +281,28 @@ class SimpleTokenizer(object):
         special_tokens = ['<start_of_text>', '<end_of_text>']
         if additional_special_tokens:
             special_tokens += additional_special_tokens
-        vocab.extend(special_tokens)
-        self.encoder = dict(zip(vocab, range(len(vocab))))
-        self.decoder = {v: k for k, v in self.encoder.items()}
+        self.encoder = {t: i for i, t in enumerate(vocab)}
+        # A literal special token can also be a byte in the original BPE vocabulary.
+        self._bpe_encoder = self.encoder.copy() if any(t in self.encoder for t in special_tokens) else self.encoder
+        self.encoder.update((t, i) for i, t in enumerate(special_tokens, start=len(vocab)))
+        self.decoder = dict(enumerate(vocab + special_tokens))
         self.bpe_ranks = dict(zip(merges, range(len(merges))))
-        self.cache = {t:t for t in special_tokens}
+        self.cache = {}
+        # Special tokens are literal text, not byte-encoded BPE pieces.
+        self._special_token_ids = {t: self.encoder[t] for t in special_tokens}
+        self._special_token_bytes = {
+            self.encoder[t]: ''.join(self.byte_encoder[b] for b in t.encode('utf-8'))
+            for t in special_tokens
+        }
         if clean == 'lower':
             for t in special_tokens:
-                self.cache.setdefault(t.lower(), t)
+                self._special_token_ids.setdefault(t.lower(), self.encoder[t])
         special = "|".join(re.escape(t) for t in special_tokens)
         self.pat = re.compile(
             special + r"""|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+""",
             re.IGNORECASE,
         )
-        self.vocab_size = len(self.encoder)
+        self.vocab_size = len(self.decoder)
         self.all_special_ids = [self.encoder[t] for t in special_tokens]
         self.sot_token_id = self.all_special_ids[0]
         self.eot_token_id = self.all_special_ids[1]
@@ -350,8 +358,11 @@ class SimpleTokenizer(object):
         bpe_tokens = []
         text = self.clean_fn(text)
         for token in re.findall(self.pat, text):
+            if token in self._special_token_ids:
+                bpe_tokens.append(self._special_token_ids[token])
+                continue
             token = ''.join(self.byte_encoder[b] for b in token.encode('utf-8'))
-            bpe_tokens.extend(self.encoder[bpe_token] for bpe_token in self.bpe(token).split(' '))
+            bpe_tokens.extend(self._bpe_encoder[bpe_token] for bpe_token in self.bpe(token).split(' '))
         if add_special_tokens:
             bpe_tokens = [self.sot_token_id] + bpe_tokens + [self.eot_token_id]
         return bpe_tokens
@@ -365,9 +376,12 @@ class SimpleTokenizer(object):
         tokens = _truncate_at_eos(tokens, self.eot_token_id, stop_at_eos)
         if skip_special_tokens:
             tokens = [token for token in tokens if token not in self.all_special_ids]
-        text = ''.join([self.decoder[token] for token in tokens])
-        text = bytearray([self.byte_decoder[c] for c in text]).decode('utf-8', errors="replace").replace('</w>', ' ')
-        return text
+        text = ''.join(
+            self._special_token_bytes[token] if token in self._special_token_bytes
+            else self.decoder[token].replace('</w>', self.byte_encoder[32])
+            for token in tokens
+        )
+        return bytearray(self.byte_decoder[c] for c in text).decode('utf-8', errors="replace")
 
     def batch_decode(
             self,
