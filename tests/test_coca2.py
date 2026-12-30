@@ -592,6 +592,40 @@ def test_coca_generate_copies_generation_config_and_fills_special_ids():
     assert config.use_cache is True
 
 
+def test_coca_top_p_uses_full_vocabulary(monkeypatch):
+    pytest.importorskip('transformers')
+    model = _tiny_coca(bos_id=1, eos_id=2).eval()
+    image = torch.randn(1, 3, 64, 64)
+    prompt = torch.tensor([[1, 8, 9]])
+    with torch.no_grad():
+        expected = model(image, prompt)['logits'][:, -1].softmax(dim=-1)
+
+    # At p=1 all 64 tokens should reach the sampler, including the last 14 by rank.
+    sampled = []
+    multinomial = torch.multinomial
+
+    def record(probs, *args, **kwargs):
+        sampled.append(probs)
+        return multinomial(probs, *args, **kwargs)
+
+    monkeypatch.setattr(torch, 'multinomial', record)
+    model.generate(image, text=prompt, generation_type='top_p', top_p=1., seq_len=4, min_seq_len=1)
+    torch.testing.assert_close(sampled[0], expected)
+
+
+def test_coca_generate_seq_len_includes_prompt_at_transformers_default_length():
+    pytest.importorskip('transformers')
+    model = _tiny_coca(bos_id=1, eos_id=2, context_length=32).eval()
+    image = torch.randn(1, 3, 64, 64)
+    prompt = torch.tensor([[1, 8, 9]])
+    output = model.generate(
+        image, text=prompt, generation_type='top_k', top_k=1,
+        seq_len=20, min_seq_len=19, fixed_output_length=True,
+    )
+    assert output.shape == (1, 20)
+    assert torch.equal(output[:, :3], prompt)
+
+
 def test_coca_generate_uses_seq_len_when_generation_config_has_no_length():
     transformers = pytest.importorskip('transformers')
     model = _tiny_modern_coca().eval()
