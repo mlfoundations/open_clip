@@ -19,6 +19,12 @@ def batched(iterable, n):
         yield batch
 
 
+def _normalize_class_embeddings(embeddings):
+    # Opposing prompts can cancel exactly. Keep their zero vector even in fp16.
+    norms = embeddings.norm(dim=-1, keepdim=True)
+    return embeddings / norms.masked_fill(norms == 0, 1)
+
+
 def build_zero_shot_classifier(
         model,
         tokenizer: Tokenizer,
@@ -66,9 +72,7 @@ def build_zero_shot_classifier(
         else:
             class_embeddings = output
         class_embeddings = class_embeddings.reshape(num_batch_classes, num_templates, -1).mean(dim=1)
-        class_embeddings = class_embeddings / class_embeddings.norm(dim=1, keepdim=True)
-        class_embeddings = class_embeddings.T
-        return class_embeddings
+        return _normalize_class_embeddings(class_embeddings).T
 
     with torch.no_grad():
         if num_classes_per_batch:
@@ -122,8 +126,7 @@ def build_zero_shot_classifier_legacy(
                 class_embeddings = output
             # forward() returns L2-normalized features; mean then re-normalize
             class_embedding = class_embeddings.mean(dim=0)
-            class_embedding /= class_embedding.norm()
-            zeroshot_weights.append(class_embedding)
+            zeroshot_weights.append(_normalize_class_embeddings(class_embedding))
         zeroshot_weights = torch.stack(zeroshot_weights, dim=1).to(device)
 
     return zeroshot_weights

@@ -305,6 +305,8 @@ def main(args):
             unlocked_groups=args.lock_image_unlocked_groups,
             freeze_bn_stats=args.lock_image_freeze_bn_stats)
     if args.lock_text:
+        if not hasattr(model, 'lock_text_tower'):
+            raise ValueError("--lock-text requires a model with a separate text tower.")
         model.lock_text_tower(
             unlocked_layers=args.lock_text_unlocked_layers,
             freeze_layer_norm=args.lock_text_freeze_layer_norm,
@@ -591,7 +593,8 @@ def main(args):
     wb = get_wandb_backend(args)  # wandb or trackio (same API), or None; asserts the selected one is installed
     if wb is not None and is_master(args):
         _logger.debug(f'Starting {wb.__name__}.')
-        args.train_sz = data["train"].dataloader.num_samples
+        if 'train' in data:
+            args.train_sz = data["train"].dataloader.num_samples
         if args.val_data is not None:
             args.val_sz = data["val"].dataloader.num_samples
         # you will have to configure this for your project!

@@ -149,19 +149,84 @@ def test_vision_lock_includes_attentional_poolers():
     assert names[-1] == 'proj'
 
 
-def test_correct_cls_mask_config_plumbing():
-    """correct_cls_mask now flows config -> tower (it previously wasn't a CLIPTextCfg field at all)."""
-    legacy = _tiny_coca(seed=0)
-    fixed = _tiny_coca(seed=0, correct_cls_mask=True)
-    assert legacy.text.correct_cls_mask is False
-    assert fixed.text.correct_cls_mask is True
-    # same weights, different mask construction: padded input diverges
-    fixed.load_state_dict(legacy.state_dict())
-    text = torch.tensor([[1, 5, 8, 2, 0, 0, 0, 0]])
+def _trainable(model):
+    return {n for n, p in model.named_parameters() if p.requires_grad}
+
+
+@pytest.mark.parametrize('mode', [True, 'cascade', 'parallel'])
+def test_coca_lock_towers(mode):
+    """--lock-image / --lock-text call these on the model; the caption decoder is never locked."""
+    model = _tiny_coca(attentional_pool=mode)
+    everything = _trainable(model)
+    visual = {n for n in everything if n.startswith('visual.')}
+    text = {n for n in everything if n.startswith('text.')}
+
+    model.lock_image_tower()
+    assert _trainable(model) == everything - visual
+    model.lock_image_tower(unlocked_groups=1)
+    head = _trainable(model) & visual
+    assert head and all(n.startswith(('visual.attn_pool', 'visual.proj')) for n in head)
+    model.lock_image_tower(unlocked_groups=100)
+    assert _trainable(model) == everything
+
+    model.lock_text_tower()
+    assert _trainable(model) == everything - text
+    model.lock_text_tower(unlocked_layers=1)
+    assert _trainable(model) & text == {'text.text_projection'}
+
+
+def test_coca_lock_image_tower_training_step():
+    model = _tiny_coca(attentional_pool='cascade').train()
+    model.lock_image_tower()
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
+    out = model(torch.randn(2, 3, 64, 64), torch.randint(1, 60, (2, 16)))
+    (out['image_features'] @ out['text_features'].T).sum().add(out['logits'].square().mean()).backward()
+    optimizer.step()
+    changed = {n for n, p in model.named_parameters() if not torch.equal(before[n], p)}
+    assert not any(n.startswith('visual.') for n in changed)
+    assert any(n.startswith('text.') for n in changed)
+    assert any(n.startswith('text_decoder.') for n in changed)
+
+
+def test_coca_rejects_bidirectional_text():
+    with pytest.raises(ValueError, match='bidirectional'):
+        _tiny_coca(no_causal_mask=True)
+
+
+def test_coca_rejects_bidirectional_hf_encoder(tmp_path):
+    transformers = pytest.importorskip('transformers')
+    transformers.RobertaConfig(
+        vocab_size=64, hidden_size=64, intermediate_size=128, num_attention_heads=2, num_hidden_layers=1,
+    ).save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match='bidirectional'):
+        _tiny_coca(hf_model_name=str(tmp_path), hf_model_pretrained=False)
+
+
+@pytest.mark.parametrize('correct_cls_mask', [False, True])
+def test_coca_cls_mask(correct_cls_mask):
+    model = _tiny_coca(correct_cls_mask=correct_cls_mask).eval()
+    text = torch.tensor([[1, 0, 8, 2, 0, 0]])
+    valid = torch.tensor([[True, True, True, True, False, False]])
     with torch.no_grad():
-        f_legacy = legacy.eval().encode_text(text)
-        f_fixed = fixed.eval().encode_text(text)
-    assert not torch.allclose(f_legacy, f_fixed)
+        _, mask = model.text._embeds(text, attention_mask=valid)
+        expected = torch.tensor([True, True, True, True, False, False, correct_cls_mask])
+        assert torch.equal(mask[0, -1].isfinite(), expected)
+        # A masked first pad must not affect the contrastive embedding.
+        ref = model.encode_text(text, text_valid=valid)
+        text[0, 4] = 9
+        torch.testing.assert_close(model.encode_text(text, text_valid=valid), ref)
+
+
+@pytest.mark.parametrize('scaled_cosine', [False, True])
+def test_coca_fully_masked_queries(scaled_cosine):
+    tower = _tiny_coca(scaled_cosine_attn=scaled_cosine).text
+    for block in tower.transformer.resblocks:
+        block.attn.use_sdpa = False
+    pooled, tokens = tower(torch.tensor([[0, 0, 0], [0, 1, 2]]))
+    assert pooled.isfinite().all() and tokens.isfinite().all()
+    (pooled.sum() + tokens.sum()).backward()
+    assert all(p.grad.isfinite().all() for p in tower.parameters() if p.grad is not None)
 
 
 def test_coca2_config():
@@ -182,15 +247,42 @@ def test_coca_checkpoint_resize_preserves_cls_position(tmp_path, context_length)
     state = _tiny_coca().state_dict()
     pos = state["text.positional_embedding"]
     pos[:-1].zero_()
-    pos[-1].fill_(1)
     checkpoint = tmp_path / "coca.pt"
     torch.save(state, checkpoint)
 
-    model = _tiny_coca(context_length=context_length)
+    model = _tiny_coca(context_length=context_length, correct_cls_mask=True).eval()
     open_clip.load_checkpoint(model, checkpoint)
     resized = model.text.positional_embedding
     assert torch.equal(resized[-1], pos[-1])
     assert torch.count_nonzero(resized[:-1]) == 0
+
+    # The resized CLS position must also be used when the input stops before the context limit.
+    short = torch.tensor([[1, 5, 8, 2]])
+    padded = torch.nn.functional.pad(short, (0, context_length - short.shape[1]))
+    with torch.no_grad():
+        torch.testing.assert_close(model.encode_text(short), model.encode_text(padded))
+
+
+def test_coca_short_text_cls_position_grad():
+    model = _tiny_coca(correct_cls_mask=True)
+    text = torch.tensor([[1, 5, 8, 2]])
+    model.encode_text(text).sum().backward()
+    grad = model.text.positional_embedding.grad
+    assert grad[-1].abs().sum() > 0
+    assert torch.count_nonzero(grad[text.shape[1]:-1]) == 0
+
+
+def test_coca_full_length_cls_position():
+    tower = _tiny_coca().text
+    text = torch.randint(1, 60, (2, tower.context_length))
+    with torch.no_grad():
+        x, _ = tower._embeds(text)
+        cls = tower.cls_emb.expand(text.shape[0], 1, -1)
+        expected = torch.cat([tower.token_embedding(text), cls], dim=1) + tower.positional_embedding
+        assert torch.equal(x, expected)
+
+    with pytest.raises(RuntimeError):
+        tower(torch.nn.functional.pad(text, (0, 1)))
 
 
 def test_multimodal_transformer_calls_init_parameters_from_constructor(monkeypatch):
@@ -369,6 +461,14 @@ def test_modern_coca_task_and_grads():
     assert model.visual.attn_pool_contrastive.query.grad is not None
 
 
+def test_multimodal_wrapper_can_generate():
+    pytest.importorskip('transformers')
+    from open_clip.generation import MultimodalGenerationWrapper
+
+    assert MultimodalGenerationWrapper.can_generate()
+    assert not MultimodalGenerationWrapper._supports_cache_class
+
+
 def test_modern_coca_generate():
     pytest.importorskip('transformers')
     model = _tiny_modern_coca().eval()
@@ -408,6 +508,19 @@ def test_coca_generate_with_non_native_text_tower_no_token_embedding():
     )
     assert out.shape[0] == 2 and out.shape[1] <= 8
     assert torch.equal(out[:, 0], torch.full_like(out[:, 0], 1))
+
+
+def test_coca_generate_preserves_valid_zero_token():
+    transformers = pytest.importorskip('transformers')
+    model = _tiny_coca(bos_id=1, eos_id=2).eval()
+    image = torch.randn(1, 3, 64, 64)
+    prompt = torch.tensor([[1, 0, 5, 0]])
+    valid = torch.tensor([[True, True, True, False]])
+    config = transformers.GenerationConfig(max_new_tokens=1, return_dict_in_generate=True, output_scores=True)
+    with torch.no_grad():
+        expected = model(image, prompt, text_valid=valid)['logits'][:, 2]
+        out = model.generate(image, text=prompt, text_valid=valid, generation_config=config)
+    torch.testing.assert_close(out.scores[0], expected)
 
 
 def test_coca_generate_keeps_provided_prompt_and_trims_common_padding():
