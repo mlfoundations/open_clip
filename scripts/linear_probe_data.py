@@ -7,7 +7,7 @@ import csv
 import hashlib
 import io
 import json
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 
 import numpy as np
@@ -163,8 +163,14 @@ def sample_values(row, spec, classnames, task, fallback_id):
         raise ValueError('Every sample needs a stable image ID; configure id_key.')
     if group_key and (group_id is None or str(group_id) == ''):
         raise ValueError(f'Missing group ID for {image_id}.')
+    value = field(row, spec['target_key'])
+    if (task == 'single-label' and spec['type'] == 'webdataset'
+            and spec['target_key'] == 'cls' and isinstance(value, bytes)):
+        # A .cls ID is stored as bytes and may also match a different class's name.
+        with suppress(ValueError):  # Leave non-numeric names for label_index.
+            value = int(value)
     target = parse_target(
-        field(row, spec['target_key']),
+        value,
         task,
         classnames,
         spec.get('target_format', 'indices'),
