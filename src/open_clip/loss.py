@@ -405,7 +405,7 @@ class SigLipLoss(nn.Module):
             chunk_size: int = 0,
     ):
         super().__init__()
-        self.cache_labels = cache_labels
+        self.cache_labels = False  # retained for compatibility
         self.rank = rank
         self.world_size = world_size
         dist_impl = dist_impl or 'gather'
@@ -426,11 +426,8 @@ class SigLipLoss(nn.Module):
         self.dist_impl = dist_impl
         self.chunk_size = chunk_size
 
-        # cache state FIXME cache not currently used, worthwhile?
-        self.prev_num_logits = 0
-        self.labels = {}
-
     def get_ground_truth(self, device, dtype, num_logits, negative_only=False) -> torch.Tensor:
+        """Explicit targets for external callers. The loss applies the signs directly to the logits."""
         labels = -torch.ones((num_logits, num_logits), device=device, dtype=dtype)
         if not negative_only:
             labels = 2 * torch.eye(num_logits, device=device, dtype=dtype) + labels
@@ -445,21 +442,9 @@ class SigLipLoss(nn.Module):
     def _loss(self, image_features, text_features, logit_scale, logit_bias=None, negative_only=False):
         if self.chunk_size > 0:
             return self._chunked_loss(image_features, text_features, logit_scale, logit_bias, negative_only)
-        logits = self.get_logits(image_features, text_features, logit_scale, logit_bias)
-        # Keep the reduction in fp32.  SigLIP sums B x N binary losses, so an
-        # fp16/bfloat16 reduction can overflow for otherwise perfectly valid
-        # large-batch logits (the per-pair values are finite).  Upcasting the
-        # logits also gives logsigmoid a stable accumulation dtype while the
-        # feature projection above remains in the model/autocast dtype.
-        logits = logits.float()
-        labels = self.get_ground_truth(
-            image_features.device,
-            logits.dtype,
-            image_features.shape[0],
-            negative_only=negative_only,
-        )
-        loss = -F.logsigmoid(labels * logits).sum() / image_features.shape[0]
-        return loss
+        return self._loss_chunk(
+            image_features, text_features, logit_scale, logit_bias, 0, negative_only,
+        ) / image_features.shape[0]
 
     def _chunked_loss(self, image_features, text_features, logit_scale, logit_bias=None, negative_only=False):
         """Memory-efficient loss that chunks the logit computation.
@@ -469,10 +454,6 @@ class SigLipLoss(nn.Module):
         so earlier chunks' logits do not remain live until the final reduction.
         This trades additional computation for memory; feature storage is unchanged.
         Useful when per-device batch is large (e.g. B > 4096).
-
-        Uses softplus(logits) for negatives and softplus(-logits) for diagonal
-        positives. Flip the diagonal before softplus to avoid cancellation
-        from subtracting positive logits after reduction, without a labels tensor.
         """
         B = image_features.shape[0]
         chunk_size = min(self.chunk_size, B)
@@ -499,11 +480,10 @@ class SigLipLoss(nn.Module):
         return total_loss / B
 
     def _loss_chunk(self, image_features, text_features, logit_scale, logit_bias, start, negative_only):
-        logits = self.get_logits(image_features, text_features, logit_scale, logit_bias)
-        # A chunk's fp16 reduction can overflow before being added to the fp32 total.
-        logits = logits.float()
+        # Sum in fp32 for both a whole block and a checkpointed chunk.
+        logits = self.get_logits(image_features, text_features, logit_scale, logit_bias).float()
         if not negative_only:
-            # Logits are a fresh temporary; flipping their diagonal gives stable positive losses.
+            # softplus(-x) for positives, softplus(x) for negatives. The logits are a fresh temporary.
             logits.diagonal(offset=start).neg_()
         return F.softplus(logits).sum()
 

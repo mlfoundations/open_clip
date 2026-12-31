@@ -17,6 +17,7 @@ OpenCLIP 4.x moves training onto a new stack, organized around `TrainingTask` wr
 
 ## Breaking changes: Python API
 
+- Both dense and chunked SigLIP compute pair signs directly. `SigLipLoss.get_ground_truth()` remains available for explicit labels, but overriding it no longer changes the dense loss.
 - CLIP builds rank-local targets on each call. The legacy `cache_labels` argument is accepted and ignored, so the same loss instance can be used for inference and training.
 - Built-in contrastive and distillation losses now reduce FP16/BF16 values in FP32 and return FP32 scalars. `--contrastive-loss-compute-dtype model` (the default) preserves the logits dtype and autocast policy. Use `float32` to upcast contrastive logits before cross-entropy.
 - `CoCaLoss.caption_loss` now defaults to `None` to use the shared caption cross-entropy. You can still assign a custom loss for materialized logits with z-loss disabled. It receives `[B, V, L]` logits and `[B, L]` targets with ignored positions marked `-100`, and handles its own scalar reduction.

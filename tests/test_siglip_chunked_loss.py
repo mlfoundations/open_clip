@@ -1,9 +1,4 @@
-"""Parity test for SigLipLoss with chunk_size > 0.
-
-Verifies the chunked path matches the reference (chunk_size=0) within floating-point tolerance
-across multiple chunk sizes and both ground-truth modes (negative_only on/off),
-in the forward pass and the gradient.
-"""
+"""Check dense and chunked SigLIP losses against explicit pair labels."""
 import pytest
 import torch
 
@@ -32,10 +27,10 @@ def test_chunked_matches_reference_forward(chunk_size, negative_only):
 
 
 @pytest.mark.parametrize("B,chunk_size,margin", [
-    (64, 32, None), (64, 8, None), (70, 8, None), (7, 3, 15.0), (7, 3, 20.0),
+    (64, 0, None), (64, 32, None), (64, 8, None), (70, 8, None), (7, 3, 15.0), (7, 3, 20.0),
 ])
 @pytest.mark.parametrize("negative_only", [False, True])
-def test_chunked_matches_reference_backward(B, chunk_size, margin, negative_only):
+def test_siglip_matches_explicit_labels_backward(B, chunk_size, margin, negative_only):
     """Loss and gradients match, including confident pairs with tiny nonzero losses."""
     if margin is None:
         inputs = _make_inputs(B=B)
@@ -44,7 +39,10 @@ def test_chunked_matches_reference_backward(B, chunk_size, margin, negative_only
     atol = 1e-5 if margin is None else 0.0
     ref_inputs = [t.clone().requires_grad_(True) for t in inputs]
     chunk_inputs = [t.clone().requires_grad_(True) for t in inputs]
-    ref_loss = SigLipLoss()._loss(*ref_inputs, negative_only=negative_only)
+    ref = SigLipLoss()
+    logits = ref.get_logits(*ref_inputs)
+    labels = ref.get_ground_truth(logits.device, logits.dtype, B, negative_only)
+    ref_loss = -torch.nn.functional.logsigmoid(labels * logits).sum() / B
     chunk_loss = SigLipLoss(chunk_size=chunk_size)._loss(*chunk_inputs, negative_only=negative_only)
     torch.testing.assert_close(chunk_loss, ref_loss, rtol=1e-5, atol=atol)
     ref_loss.backward()
