@@ -1,5 +1,6 @@
 """Public trainer helper behavior across current and legacy import paths."""
 import logging
+import ntpath
 import pickle
 import random
 from types import SimpleNamespace
@@ -106,12 +107,23 @@ def test_checkpoint_selection_preserves_legacy_sharded_exclusion(tmp_path):
 
 
 @pytest.mark.parametrize("entrypoint", [main, legacy_main])
-def test_remote_checkpoint_selection(entrypoint, monkeypatch):
-    response = SimpleNamespace(returncode=0, stdout=b"date 100 epoch_2.pt\ndate 100 epoch_10.pt\n")
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b""])
+def test_remote_checkpoint_selection(entrypoint, ending, monkeypatch):
+    # Exercise Windows path joining even on POSIX CI, without changing the process-wide os.path.
+    monkeypatch.setattr(file_utils, "os", SimpleNamespace(path=ntpath))
+    response = SimpleNamespace(returncode=0, stdout=b"date 100 epoch_2.pt\ndate 100 epoch_10.pt" + ending)
     monkeypatch.setattr(file_utils.subprocess, "run", lambda *args, **kwargs: response)
     assert entrypoint.get_latest_checkpoint("s3://bucket/run", True) == "s3://bucket/run/epoch_10.pt"
     response.returncode = 1
     assert entrypoint.get_latest_checkpoint("s3://bucket/run", True) is None
+
+
+def test_remote_sync_paths_on_windows(monkeypatch):
+    monkeypatch.setattr(file_utils, "os", SimpleNamespace(path=ntpath))
+    run = file_utils.join_remote_path("s3://bucket/prefix/", "run")
+    assert run == "s3://bucket/prefix/run"
+    assert file_utils.join_remote_path(run, "checkpoints") == "s3://bucket/prefix/run/checkpoints"
+    assert file_utils.join_remote_path(r"D:\backup", "run") == r"D:\backup\run"
 
 
 @pytest.mark.parametrize("variable", [False, True])

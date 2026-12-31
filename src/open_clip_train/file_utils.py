@@ -2,6 +2,7 @@ import glob
 import logging
 import multiprocessing
 import os
+import posixpath
 import re
 import subprocess
 import time
@@ -9,6 +10,12 @@ import fsspec
 import torch
 
 _logger = logging.getLogger(__name__)
+
+
+def join_remote_path(base: str, name: str) -> str:
+    """Use forward slashes for URIs and native paths for local fsspec destinations."""
+    return posixpath.join(base, name) if '://' in base else os.path.join(base, name)
+
 
 def remote_sync_s3(local_dir, remote_dir):
     # skip epoch_latest which can change during sync.
@@ -103,7 +110,10 @@ def get_latest_checkpoint(path: str, remote: bool, *, include_sharded: bool = Tr
         _logger.debug("Remote checkpoint listing: %s", result)
         if result.returncode == 1:
             return None
-        checkpoints = [os.path.join(path, x.split(' ')[-1]) for x in result.stdout.decode().split('\n')[:-1]]
+        checkpoints = [
+            posixpath.join(path, line.rsplit(' ', 1)[-1])
+            for line in result.stdout.decode().splitlines() if line
+        ]
     else:
         # Flat like the remote listing; recursing would also pick up _metadata_extra.pt inside sharded DCP dirs.
         checkpoints = glob.glob(os.path.join(path, '*.pt'))
