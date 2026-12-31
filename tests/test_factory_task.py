@@ -11,7 +11,6 @@ import torch
 from util_test import create_tiny_model
 from open_clip import create_loss, create_task, loss as loss_module
 from open_clip.naflex_config import NaFlexDataConfig
-from open_clip.model_traits import CLIP_TRAITS
 from open_clip_train.loss import create_loss_from_args
 from open_clip_train.params import parse_args
 from open_clip.task import CLIPTask, SigLIPTask, CoCaTask, DistillCLIPTask
@@ -188,39 +187,6 @@ def test_create_task_always_uses_local_loss_and_gather_with_grad():
     task = create_task(args, model=model)
     assert task.loss.local_loss is True
     assert task.loss.gather_with_grad is True
-
-
-@pytest.mark.parametrize(
-    ("torchcompile", "strategy", "expected_cache"),
-    [
-        (False, "task", True),
-        (True, "model", True),
-        (True, "task", False),
-        (True, "step", False),
-    ],
-)
-def test_create_task_sets_cache_labels_for_compile_strategy(torchcompile, strategy, expected_cache):
-    model = create_tiny_model("clip")
-    args = _make_args(torchcompile=torchcompile, torchcompile_strategy=strategy)
-    task = create_task(args, model=model)
-
-    assert task.loss.cache_labels is expected_cache
-
-
-@pytest.mark.parametrize(
-    ("torchcompile", "strategy", "expected_cache"),
-    [
-        (False, "task", True),
-        (True, "model", True),
-        (True, "task", False),
-        (True, "step", False),
-    ],
-)
-def test_legacy_loss_sets_cache_labels_for_compile_strategy(torchcompile, strategy, expected_cache):
-    args = _make_args(torchcompile=torchcompile, torchcompile_strategy=strategy)
-    loss = create_loss_from_args(args, model=types.SimpleNamespace(traits=CLIP_TRAITS))
-
-    assert loss.cache_labels is expected_cache
 
 
 @pytest.mark.parametrize("chunk_size", [0, 3])

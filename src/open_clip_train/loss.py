@@ -1,5 +1,5 @@
 """Translate legacy training settings into the standalone loss factory's explicit options."""
-from open_clip.factory import create_loss, _use_loss_label_cache
+from open_clip.factory import create_loss
 from open_clip.model_traits import ModelFamily, get_model_traits, validate_distillation
 from open_clip.task import unwrap_model
 
@@ -24,7 +24,7 @@ def create_loss_from_args(args, model):
 
     kwargs = {}
     if loss_type != "genlip":
-        kwargs.update(rank=args.rank, world_size=args.world_size, cache_labels=_use_loss_label_cache(args))
+        kwargs.update(rank=args.rank, world_size=args.world_size)
     if loss_type in ("clip", "distill_clip", "coca"):
         kwargs["contrastive_loss_compute_dtype"] = getattr(args, 'contrastive_loss_compute_dtype', 'model')
     if loss_type in ("coca", "genlip"):
