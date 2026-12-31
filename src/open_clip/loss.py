@@ -460,14 +460,16 @@ class SigLipLoss(nn.Module):
         # logits also gives logsigmoid a stable accumulation dtype while the
         # feature projection above remains in the model/autocast dtype.
         logits = logits.float()
-        labels = self.get_ground_truth(
-            image_features.device,
-            logits.dtype,
-            image_features.shape[0],
-            negative_only=negative_only,
-        )
-        loss = -F.logsigmoid(labels * logits).sum() / image_features.shape[0]
-        return loss
+        batch_size = image_features.shape[0]
+        if type(self) is SigLipLoss and logits.shape == (batch_size, batch_size):
+            # The fresh logits can carry the label signs without a dense target matrix.
+            logits.neg_()
+            if not negative_only:
+                logits.diagonal().neg_()
+        else:
+            labels = self.get_ground_truth(image_features.device, logits.dtype, batch_size, negative_only=negative_only)
+            logits = labels * logits
+        return -F.logsigmoid(logits).sum() / batch_size
 
     def _chunked_loss(self, image_features, text_features, logit_scale, logit_bias=None, negative_only=False):
         """Memory-efficient loss that chunks the logit computation.

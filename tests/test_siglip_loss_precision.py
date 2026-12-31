@@ -52,3 +52,20 @@ def test_siglip_chunked_low_precision_gradients_are_finite(dtype):
     assert image.grad is not None
     assert torch.isfinite(image.grad).all()
 
+
+@pytest.mark.parametrize("negative_only", [False, True])
+def test_siglip_dense_matches_explicit_labels(negative_only):
+    generator = torch.Generator().manual_seed(7)
+    image = torch.randn(7, 4, generator=generator, requires_grad=True)
+    text = torch.randn(7, 4, generator=generator, requires_grad=True)
+    scale = torch.tensor(10., requires_grad=True)
+    bias = torch.tensor(-2., requires_grad=True)
+    inputs = image, text, scale, bias
+    loss = SigLipLoss()
+    logits = loss.get_logits(*inputs)
+    labels = loss.get_ground_truth(image.device, logits.dtype, len(image), negative_only)
+    expected = -torch.nn.functional.logsigmoid(labels * logits).sum() / len(image)
+
+    actual = loss._loss(*inputs, negative_only=negative_only)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs), torch.autograd.grad(expected, inputs))
