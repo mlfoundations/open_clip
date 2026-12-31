@@ -28,17 +28,18 @@ def test_create_model_downloads_only_requested_weights(tmp_path, monkeypatch, so
 
     model_cfg = _tiny_clip_cfg()
     preprocess_cfg = {'resize_mode': 'squash'}
-    config_path = tmp_path / 'open_clip_config.json'
-    config_path.write_text(json.dumps({'model_cfg': model_cfg, 'preprocess_cfg': preprocess_cfg}))
-    checkpoint = tmp_path / 'tiny.pt'
-    weights = _tiny_clip().state_dict()
-    torch.save(weights, checkpoint)
-    weight_requests = []
+    if load_weights:
+        checkpoint = tmp_path / 'tiny.pt'
+        weights = _tiny_clip().state_dict()
+        torch.save(weights, checkpoint)
 
     def download(repo_id, filename, **kwargs):
-        if filename == config_path.name:
+        if filename == 'open_clip_config.json':
+            config_path = tmp_path / filename
+            config_path.write_text(json.dumps({'model_cfg': model_cfg, 'preprocess_cfg': preprocess_cfg}))
             return str(config_path)
-        weight_requests.append(filename)
+        if not load_weights:
+            pytest.fail(f"Unexpected weight download: {filename}")
         return str(checkpoint)
 
     monkeypatch.setattr(pretrained, 'hf_hub_download', download)
@@ -50,7 +51,6 @@ def test_create_model_downloads_only_requested_weights(tmp_path, monkeypatch, so
         model = open_clip.create_model('hf-hub:org/tiny', load_weights=load_weights)
 
     assert open_clip.get_model_preprocess_cfg(model)['resize_mode'] == 'squash'
-    assert len(weight_requests) == int(load_weights)
     if load_weights:
         torch.testing.assert_close(model.visual.proj, weights['visual.proj'])
 

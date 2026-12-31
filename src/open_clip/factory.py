@@ -441,12 +441,6 @@ def create_model(
                     model_cfg = local_json_config['model_cfg']
                     preprocess_cfg = merge_preprocess_dict(preprocess_cfg, local_json_config.get('preprocess_cfg', {}))
                     _logger.info(f"Loaded model config and preprocess from: {local_config_path}")
-                    # Look for weights checkpoint in the same directory
-                    checkpoint_path = _find_checkpoint_in_dir(local_path)
-                    if checkpoint_path:
-                        _logger.info(f"Found CLIP weights in local folder: {checkpoint_path}")
-                    else:
-                        _logger.warning(f"Local config loaded, but no CLIP weights found in {local_path}")
                 else:
                     # Config file exists but lacks the necessary key
                     raise ValueError(f"Local config {local_config_path} missing 'model_cfg'.")
@@ -456,6 +450,13 @@ def create_model(
         else:
             # Directory exists but the config file is missing
             raise FileNotFoundError(f"'local-dir:' specified, but config file missing: {local_config_path}")
+
+        if load_weights:
+            checkpoint_path = _find_checkpoint_in_dir(local_path)
+            if checkpoint_path:
+                _logger.info(f"Found CLIP weights in local folder: {checkpoint_path}")
+            else:
+                _logger.warning(f"Local config loaded, but no CLIP weights found in {local_path}")
 
     elif schema == 'hf-hub':
         # Handle Hugging Face Hub schema
@@ -470,16 +471,15 @@ def create_model(
             model_cfg = hf_config['model_cfg']
             preprocess_cfg = merge_preprocess_dict(preprocess_cfg, hf_config.get('preprocess_cfg', {}))
             _logger.info(f"Loaded model config from HF Hub: {model_id}")
-            if load_weights:
-                try:
-                    checkpoint_path = download_pretrained_from_hf(model_id, cache_dir=cache_dir)
-                    _logger.info(f"Found default weights file on HF Hub: {checkpoint_path}")
-                except Exception as e_weights:
-                    # Log warning if weights download fails, but proceed (might only need config)
-                    _logger.warning(f"Could not find/download default weights on HF Hub for {model_id}: {e_weights}")
-        except Exception as e_config:
-            # Handle errors during config fetching from HF Hub
-            raise RuntimeError(f"Failed initial config/weights load from HF Hub {model_id}: {e_config}") from e_config
+        except Exception as e:
+            raise RuntimeError(f"Failed to load config from HF Hub {model_id}: {e}") from e
+
+        if load_weights:
+            try:
+                checkpoint_path = download_pretrained_from_hf(model_id, cache_dir=cache_dir)
+                _logger.info(f"Found default weights file on HF Hub: {checkpoint_path}")
+            except Exception as e:
+                _logger.warning(f"Could not find/download default weights on HF Hub for {model_id}: {e}")
 
     # No Schema Prefix - Use built-in name + pretrained arg (tag or file)
     elif schema is None:
@@ -505,12 +505,11 @@ def create_model(
                     try:
                         checkpoint_path = download_pretrained(pretrained_cfg_for_tag, cache_dir=cache_dir)
                     except Exception as e:
-                        _logger.error(f"Failed to download weights for tag '{pretrained}': {e}")
-                        raise RuntimeError(f"Failed to download weights for tag '{pretrained}': {e}")
+                        raise RuntimeError(f"Failed to download weights for tag '{pretrained}': {e}") from e
             elif os.path.isfile(pretrained):
                 # Handle pretrained file path
                 _logger.info(f"`pretrained` specifies file path: {pretrained}")
-                checkpoint_path = pretrained
+                checkpoint_path = pretrained if load_weights else None
             else:
                 _logger.error(
                     f"Pretrained tag or path ({pretrained}) for '{model_name_cleaned}' not found. "
@@ -557,27 +556,16 @@ def create_model(
         if "multimodal_cfg" in model_cfg:
             model_cfg["multimodal_cfg"]["context_length"] = force_context_length
 
-    # Check compatibility (e.g., QuickGELU warning for tags)
-    if schema is None and pretrained_cfg_for_tag:
-        # Only perform check if config came from built-in and weights from a tag
-        model_quick_gelu = model_cfg.get('quick_gelu', False) # Check the potentially overridden value
+    # Check QuickGELU compatibility after applying model overrides.
+    if load_weights and pretrained_cfg_for_tag:
+        model_quick_gelu = model_cfg.get('quick_gelu', False)
         tag_quick_gelu = pretrained_cfg_for_tag.get('quick_gelu', False)
         if tag_quick_gelu != model_quick_gelu:
-            # Warn if the final model config's GELU setting mismatches the tag's training setting
-             warnings.warn(
-                 f"QuickGELU mismatch between final model config (quick_gelu={model_quick_gelu}) "
-                 f"and pretrained tag '{pretrained}' (quick_gelu={tag_quick_gelu}).",
-                 UserWarning
-             )
-
-    # Decide whether to use the checkpoint path based on load_weights
-    if checkpoint_path is not None:
-        if not load_weights:
-            _logger.info(
-                f"Potential checkpoint path '{checkpoint_path}' found, but skipping assignment due to load_weights=False.")
-            checkpoint_path = None
-    else:
-        _logger.info("No potential checkpoint path found from config source or pretrained arg.")
+            warnings.warn(
+                f"QuickGELU mismatch between final model config (quick_gelu={model_quick_gelu}) "
+                f"and pretrained tag '{pretrained}' (quick_gelu={tag_quick_gelu}).",
+                UserWarning
+            )
 
     # Strip removed legacy kwargs that external callers may still pass
     if 'jit' in model_kwargs:
