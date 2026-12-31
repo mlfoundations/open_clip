@@ -1,7 +1,7 @@
 import json
 import importlib
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 import torch
@@ -416,12 +416,28 @@ def test_push_to_hf_hub_tiktoken_deletes_stale_hf_tokenizer_files(monkeypatch, r
     assert "merges.txt" in delete_patterns
 
 
-def test_push_pretrained_round_trips_resolved_config(monkeypatch, tmp_path):
+def test_model_config_copies_containers_without_deepcopying_custom_kwargs():
+    vision = dict(image_size=32, layers=1, width=64, patch_size=8, norm_kwargs=MappingProxyType({"eps": 1e-5}))
+    text = dict(context_length=8, vocab_size=64, width=64, heads=2, layers=1, norm_kwargs={"eps": 1e-5})
+    model = open_clip.create_model("ViT-S-32", vision_cfg=vision, text_cfg=text)
+    text["norm_kwargs"]["eps"] = 1e-3
+    assert model.model_cfg["text_cfg"]["norm_kwargs"]["eps"] == 1e-5
+
+
+@pytest.mark.parametrize("use_timm", [False, True])
+def test_push_pretrained_round_trips_resolved_config(monkeypatch, tmp_path, use_timm):
     hf_push = importlib.import_module("open_clip.push_to_hf_hub")
     name = "test-push-overrides"
+    if use_timm:
+        if not hasattr(pytest.importorskip("timm").models, "get_model_args"):
+            pytest.skip("timm does not record resize arguments")
+        vision = dict(image_size=32, timm_model_name="vit_tiny_patch16_224",
+                      timm_model_kwargs=dict(img_size=32, depth=1, embed_dim=64, num_heads=2))
+    else:
+        vision = dict(image_size=32, layers=1, width=64, patch_size=8)
     monkeypatch.setitem(open_clip.factory._MODEL_CONFIGS, name, {
         "embed_dim": 32,
-        "vision_cfg": {"image_size": 32, "layers": 1, "width": 64, "patch_size": 8},
+        "vision_cfg": vision,
         "text_cfg": {"context_length": 77, "vocab_size": 64, "width": 64, "heads": 2, "layers": 1},
     })
     checkpoint = tmp_path / "trained.pt"
@@ -439,7 +455,7 @@ def test_push_pretrained_round_trips_resolved_config(monkeypatch, tmp_path):
     hf_push.push_pretrained_to_hf_hub(name, str(checkpoint), str(saved_dir), **overrides)
     model = open_clip.create_model(name, pretrained=str(checkpoint), **overrides).eval()
     reloaded = open_clip.create_model(f"local-dir:{saved_dir}", require_pretrained=True).eval()
-    assert reloaded.model_cfg == model.model_cfg
+    assert reloaded.model_cfg == json.loads(json.dumps(model.model_cfg))
     assert reloaded.model_cfg["quick_gelu"] and reloaded.model_cfg["custom_text"]
     assert reloaded.model_cfg["vision_cfg"]["patch_dropout"] == 0.25
 

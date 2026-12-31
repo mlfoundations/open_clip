@@ -48,6 +48,15 @@ def _natural_key(string_):
     return [int(s) if s.isdigit() else s for s in re.split(r'(\d+)', string_.lower())]
 
 
+def _copy_config(value):
+    """Snapshot config containers without requiring arbitrary constructor arguments to support deepcopy."""
+    if isinstance(value, dict):
+        return {k: _copy_config(v) for k, v in value.items()}
+    if type(value) in (list, tuple):
+        return type(value)(_copy_config(v) for v in value)
+    return value
+
+
 def _convert_legacy_mammut_cfg(model_cfg: dict) -> dict:
     """Translate a LAION open_clip_mammut fork config into the current MaMMUT schema.
 
@@ -582,7 +591,7 @@ def create_model(
 
     # Keep the architecture for export before adding runtime-only tower loading options.
     # Constructor kwargs take precedence over the resolved config.
-    resolved_cfg = deepcopy({**model_cfg, **model_kwargs})
+    resolved_cfg = _copy_config({**model_cfg, **model_kwargs})
 
     # Set default base weight loading flags for image and text towers
     # Only load base pretrained weights if other weights will not be loaded into respective towers
@@ -775,6 +784,17 @@ def create_model(
     if force_image_size is not None and is_timm_model and hasattr(model.visual, 'set_input_size'):
         _logger.info(f"Calling set_input_size({force_image_size}) on timm vision model.")
         model.visual.set_input_size(force_image_size)
+        # Rebuild the resized trunk before loading exported weights. Swin also resizes its windows.
+        import timm
+        trunk = getattr(model.visual, 'trunk', None)
+        if hasattr(trunk, 'set_input_size') and hasattr(timm.models, 'get_model_args'):
+            resize_args = timm.models.get_model_args(trunk)
+            cfg = resolved_cfg['vision_cfg']
+            if isinstance(cfg, dict) and 'img_size' in resize_args:
+                cfg['timm_model_kwargs'] = {
+                    **(cfg.get('timm_model_kwargs') or {}),
+                    **{k: resize_args[k] for k in ('img_size', 'window_size') if k in resize_args},
+                }
 
     # Prepare and set final image preprocessing configuration on image models.
     visual_module = getattr(model, 'visual', None)
