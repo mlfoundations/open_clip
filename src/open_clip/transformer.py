@@ -838,7 +838,8 @@ class VisionTransformer(nn.Module):
         Args:
             x: Input image tensor
             indices: Take last n blocks if int, all if None, select matching indices if sequence
-            stop_early: Stop iterating over blocks when last desired intermediate hit
+            stop_early: Stop at the last requested intermediate when intermediates_only=True;
+                final features require all blocks.
             intermediates_only: Only return intermediate features
             normalize_intermediates: Apply final norm layer to all intermediates (if possible)
             output_fmt: Shape of intermediate feature outputs
@@ -855,7 +856,7 @@ class VisionTransformer(nn.Module):
         x, intermediates = self.transformer.forward_intermediates(
             x,
             indices=indices,
-            stop_early=stop_early,
+            stop_early=stop_early and intermediates_only,
         )
 
         # process intermediates
@@ -1768,7 +1769,7 @@ class ModernTextTransformer(nn.Module):
             text,
             attention_mask=attention_mask,
             take_indices=take_indices,
-            stop_index=max_index if stop_early else None,
+            stop_index=max_index if stop_early and intermediates_only else None,
         )
         if normalize_intermediates:
             intermediates = [self.ln_final(t) for t in intermediates]
@@ -2035,7 +2036,8 @@ class TextTransformer(nn.Module):
             text: Input text ids
             attention_mask: Optional [B, L] bool/int validity (True/1 = real token); pad-value fallback when absent
             indices: Take last n blocks if int, all if None, select matching indices if sequence
-            stop_early: Stop iterating over blocks when last desired intermediate hit
+            stop_early: Stop at the last requested intermediate when intermediates_only=True;
+                final features require all blocks.
             normalize_intermediates: Apply norm layer to all intermediates
             intermediates_only: Only return intermediate features
             output_fmt: Shape of intermediate feature outputs
@@ -2050,7 +2052,7 @@ class TextTransformer(nn.Module):
             x,
             attn_mask=attn_mask,
             indices=indices,
-            stop_early=stop_early,
+            stop_early=stop_early and intermediates_only,
         )
 
         # process intermediates

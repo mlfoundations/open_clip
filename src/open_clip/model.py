@@ -543,7 +543,8 @@ class CLIP(nn.Module):
             text: Input text tensor
             image_indices: For image tower, Take last n blocks if int, all if None, select matching indices if sequence
             text_indices: Take last n blocks if int, all if None, select matching indices if sequence
-            stop_early: Stop iterating over blocks when last desired intermediate hit
+            stop_early: Stop at the last requested intermediate when intermediates_only=True;
+                final features require all blocks.
             normalize_intermediates: Apply final norm layer to all intermediates
             normalize: L2 Normalize final features
             intermediates_only: Only return intermediate features, do not return final features
@@ -582,7 +583,8 @@ class CLIP(nn.Module):
             x, intermediates = self.transformer.forward_intermediates(
                 x,
                 attn_mask=self._text_attn_mask(text),
-                indices=text_indices
+                indices=text_indices,
+                stop_early=stop_early and intermediates_only,
             )
             if normalize_intermediates:
                 intermediates = [self.ln_final(xi) for xi in intermediates]
@@ -711,7 +713,8 @@ class CustomTextCLIP(nn.Module):
             text: Input text tensor
             image_indices: For image tower, Take last n blocks if int, all if None, select matching indices if sequence
             text_indices: Take last n blocks if int, all if None, select matching indices if sequence
-            stop_early: Stop iterating over blocks when last desired intermediate hit
+            stop_early: Stop at the last requested intermediate when intermediates_only=True;
+                final features require all blocks.
             normalize: L2 Normalize final image and text features (if present)
             normalize_intermediates: Apply final encoder norm layer to all intermediates (if possible)
             intermediates_only: Only return intermediate features, do not return final features

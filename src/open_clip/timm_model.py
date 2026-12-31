@@ -199,7 +199,8 @@ class TimmModel(nn.Module):
         Args:
             x: Input image tensor
             indices: Take last n blocks if int, all if None, select matching indices if sequence
-            stop_early: Stop iterating over blocks when last desired intermediate hit
+            stop_early: Stop at the last requested intermediate when intermediates_only=True;
+                final features require all blocks.
             normalize_intermediates: Apply norm layer to all intermediates
             intermediates_only: Only return intermediate features
             output_fmt: Shape of intermediate feature outputs
@@ -214,7 +215,7 @@ class TimmModel(nn.Module):
                 indices=indices,
                 intermediates_only=intermediates_only,
                 norm=normalize_intermediates,
-                stop_early=stop_early,
+                stop_early=stop_early and intermediates_only,
                 output_fmt=output_fmt,
                 **extra_args,
             )
