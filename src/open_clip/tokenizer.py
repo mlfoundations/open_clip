@@ -261,6 +261,16 @@ def canonicalize_text(
 
 
 class SimpleTokenizer(object):
+    """Reference implementation of the original OpenAI CLIP tokenizer.
+
+    Keep this implementation simple and compatible with existing checkpoints. Prefer a separate
+    tokenizer backend for performance optimizations or more elaborate special-token handling.
+
+    ``additional_special_tokens`` accepts distinct, whitespace-free printable ASCII markers such as
+    ``[MASK]`` and ``<|image|>``. Their IDs exceed EOT, so models using them need an expanded
+    embedding table and a pooling strategy that does not rely on EOT having the highest ID.
+    """
+
     def __init__(
             self,
             bpe_path: str = default_bpe(),
@@ -280,7 +290,18 @@ class SimpleTokenizer(object):
             vocab.append(''.join(merge))
         special_tokens = ['<start_of_text>', '<end_of_text>']
         if additional_special_tokens:
-            special_tokens += additional_special_tokens
+            reserved = set(vocab + special_tokens)
+            for token in additional_special_tokens:
+                # Markers must survive byte encoding and the decoder's end-of-word replacement.
+                if not isinstance(token, str) or not re.fullmatch(r'[!-~]+', token) or '</w>' in token:
+                    raise ValueError(
+                        f"Invalid additional_special_tokens entry {token!r}. "
+                        "Use printable ASCII without whitespace or '</w>'.")
+                key = token.lower() if clean == 'lower' else token
+                if token in reserved or key in reserved:
+                    raise ValueError(f"additional_special_tokens entry {token!r} conflicts with an existing token")
+                reserved.update((token, key))
+                special_tokens.append(token)
         vocab.extend(special_tokens)
         self.encoder = dict(zip(vocab, range(len(vocab))))
         self.decoder = {v: k for k, v in self.encoder.items()}
