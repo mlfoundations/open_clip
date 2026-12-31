@@ -116,6 +116,44 @@ def test_incomplete_accumulation_window_does_not_advance_schedule(trainer):
     assert optimizer.param_groups[0]["lr"] == 0.01
 
 
+@pytest.mark.parametrize("entrypoint", [main, legacy_main])
+def test_checkpoint_selection_ignores_interrupted_save(entrypoint, tmp_path):
+    (tmp_path / "tmp.pt").write_bytes(b"partial")
+    assert entrypoint.get_latest_checkpoint(str(tmp_path), False) is None
+    checkpoint = tmp_path / "epoch_10.pt"
+    checkpoint.touch()
+    assert entrypoint.get_latest_checkpoint(str(tmp_path), False) == str(checkpoint)
+
+
+def test_remote_checkpoint_selection_ignores_interrupted_save(monkeypatch):
+    response = SimpleNamespace(returncode=0, stdout=b"date 100 epoch_10.pt\ndate 7 tmp.pt\n")
+    monkeypatch.setattr(file_utils.subprocess, "run", lambda *args, **kwargs: response)
+    assert main.get_latest_checkpoint("s3://bucket/run", True).endswith("epoch_10.pt")
+
+
+def test_fsspec_sync_skips_interrupted_save(tmp_path):
+    run, remote = tmp_path / "run", tmp_path / "remote"
+    (run / "checkpoints").mkdir(parents=True)
+    for name in ("checkpoints/epoch_10.pt", "checkpoints/epoch_latest.pt", "checkpoints/tmp.pt", "tmp.pt"):
+        (run / name).write_bytes(b"data")
+    assert file_utils.remote_sync(run.as_posix(), remote.as_posix(), "fsspec")
+    assert (remote / "checkpoints/epoch_10.pt").read_bytes() == b"data"
+    assert (remote / "tmp.pt").read_bytes() == b"data"
+    assert not (remote / "checkpoints/epoch_latest.pt").exists()
+    assert not (remote / "checkpoints/tmp.pt").exists()
+
+
+def test_s3_sync_skips_interrupted_save(monkeypatch):
+    def run(cmd, **kwargs):
+        exclusions = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--exclude"]
+        assert "checkpoints/tmp.pt" in exclusions
+        assert "*epoch_latest.pt" in exclusions
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(file_utils.subprocess, "run", run)
+    assert file_utils.remote_sync("run", "s3://bucket/run", "s3")
+
+
 def test_checkpoint_selection_preserves_legacy_sharded_exclusion(tmp_path):
     checkpoint_root = str(tmp_path)
     assert main.get_latest_checkpoint(checkpoint_root, False) is None
