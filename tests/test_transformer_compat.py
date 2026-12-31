@@ -32,6 +32,36 @@ def test_clip_bidirectional_pad_mask_matches_text_tower(intermediates):
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("model_cls, vision_cfg, text_cfg", [
+    (CLIP, dict(patch_size=16, width=32, head_width=16, layers=3), {}),
+    (CustomTextCLIP, dict(patch_size=16, width=32, head_width=16, layers=3), dict(text_arch="modern")),
+    (CustomTextCLIP, dict(timm_model_name="test_vit", timm_proj="linear"), {}),
+], ids=["clip", "modern_text", "timm"])
+def test_stop_early_keeps_final_features(model_cls, vision_cfg, text_cfg):
+    """stop_early skips the blocks after the last index, but only when no final features are returned."""
+    torch.manual_seed(0)
+    model = model_cls(
+        embed_dim=16,
+        vision_cfg=dict(image_size=160, **vision_cfg),
+        text_cfg=dict(context_length=5, vocab_size=32, width=16, heads=2, layers=3, eos_id=2, **text_cfg),
+    ).eval()
+    image, text = torch.randn(1, 3, 160, 160), torch.tensor([[1, 3, 4, 2, 0]])
+    kwargs = dict(image=image, text=text, image_indices=[0], text_indices=[0], stop_early=True)
+    with torch.no_grad():
+        final = model.forward_intermediates(**kwargs)
+        torch.testing.assert_close(final["image_features"], model.encode_image(image, normalize=True))
+        torch.testing.assert_close(final["text_features"], model.encode_text(text, normalize=True))
+
+        visual, text_tower = model.visual, getattr(model, "text", model)
+        image_blocks = visual.trunk.blocks if "timm_model_name" in vision_cfg else visual.transformer.resblocks
+        text_blocks = text_tower.blocks if text_cfg else text_tower.transformer.resblocks
+        for block in (image_blocks[1], text_blocks[1]):
+            block.register_forward_hook(lambda *_: pytest.fail("ran a block after the last index"))
+        only = model.forward_intermediates(**kwargs, intermediates_only=True)
+    for key in ("image_intermediates", "text_intermediates"):
+        torch.testing.assert_close(only[key], final[key])
+
+
 def test_text_eos_pool_uses_valid_positions():
     tower = TextTransformer(context_length=5, vocab_size=16, width=16, heads=2, layers=1,
                             pool_type="eos", eos_id=2, proj_type="none", output_tokens=True).eval()

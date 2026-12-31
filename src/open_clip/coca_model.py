@@ -339,7 +339,8 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
             text_valid: Optional [B, L] bool/int text validity (True/1 = real token); pad-value fallback when absent
             image_indices: For image tower, Take last n blocks if int, all if None, select matching indices if sequence
             text_indices: Take last n blocks if int, all if None, select matching indices if sequence
-            stop_early: Stop iterating over blocks when last desired intermediate hit
+            stop_early: Stop at the last requested intermediate when intermediates_only=True;
+                final features require all blocks.
             normalize: L2 Normalize final image and text features (if present)
             normalize_intermediates: Apply final encoder norm layer to all intermediates (if possible)
             intermediates_only: Only return intermediate features, do not return final features
