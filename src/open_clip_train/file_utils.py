@@ -20,6 +20,18 @@ def remote_sync_s3(local_dir, remote_dir):
     _logger.info(f"Successfully synced with S3 bucket")
     return True
 
+def _same_file_contents(src, dst, key):
+    # Checkpoints from different steps often have identical sizes. Compare
+    # in chunks so an unchanged checkpoint need not fit in memory twice.
+    with src.dirfs.open(key, 'rb') as local, dst.dirfs.open(key, 'rb') as remote:
+        while True:
+            chunk = local.read(1024 * 1024)
+            if chunk != remote.read(1024 * 1024):
+                return False
+            if not chunk:
+                return True
+
+
 def remote_sync_fsspec(local_dir, remote_dir):
     # FIXME currently this is slow and not recommended. Look into speeding up.
     a = fsspec.get_mapper(local_dir)
@@ -31,13 +43,12 @@ def remote_sync_fsspec(local_dir, remote_dir):
             continue
 
         _logger.info(f'Attempting to sync {k}')
-        if k in b and len(a[k]) == len(b[k]):
-            _logger.debug(f'Skipping remote sync for {k}.')
-            continue
-
         try:
-            _logger.info(f'Successful sync for {k}.')
+            if k in b and _same_file_contents(a, b, k):
+                _logger.debug(f'Skipping remote sync for {k}.')
+                continue
             b[k] = a[k]
+            _logger.info(f'Successful sync for {k}.')
         except Exception as e:
             _logger.info(f'Error during remote sync for {k}: {e}')
             return False
