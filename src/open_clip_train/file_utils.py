@@ -8,11 +8,21 @@ import time
 import fsspec
 import torch
 
+# Both trainers write this file before replacing epoch_latest.pt.
+_TMP_CHECKPOINT = 'tmp.pt'
+_TMP_CHECKPOINT_KEY = f'checkpoints/{_TMP_CHECKPOINT}'
+
 _logger = logging.getLogger(__name__)
 
 def remote_sync_s3(local_dir, remote_dir):
-    # skip epoch_latest which can change during sync.
-    result = subprocess.run(["aws", "s3", "sync", local_dir, remote_dir, '--exclude', '*epoch_latest.pt'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # The latest checkpoint and its temporary file can change during sync.
+    result = subprocess.run(
+        [
+            "aws", "s3", "sync", local_dir, remote_dir,
+            "--exclude", "*epoch_latest.pt", "--exclude", _TMP_CHECKPOINT_KEY,
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
     if result.returncode != 0:
         _logger.error(f"Error: Failed to sync with S3 bucket {result.stderr.decode('utf-8')}")
         return False
@@ -26,8 +36,7 @@ def remote_sync_fsspec(local_dir, remote_dir):
     b = fsspec.get_mapper(remote_dir)
 
     for k in a:
-        # skip epoch_latest which can change during sync.
-        if 'epoch_latest.pt' in k:
+        if 'epoch_latest.pt' in k or k == _TMP_CHECKPOINT_KEY:
             continue
 
         _logger.info(f'Attempting to sync {k}')
@@ -112,6 +121,8 @@ def get_latest_checkpoint(path: str, remote: bool, *, include_sharded: bool = Tr
             for d in glob.glob(os.path.join(path, 'epoch_*')):
                 if os.path.isdir(d) and os.path.exists(os.path.join(d, '.metadata')):
                     checkpoints.append(d)
+    # Interrupted saves can leave a partial file locally or in an older remote sync.
+    checkpoints = [p for p in checkpoints if os.path.basename(p) != _TMP_CHECKPOINT]
     if checkpoints:
         checkpoints = sorted(checkpoints, key=natural_key)
         return checkpoints[-1]
