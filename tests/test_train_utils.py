@@ -105,6 +105,22 @@ def test_checkpoint_selection_preserves_legacy_sharded_exclusion(tmp_path):
     assert legacy_main.get_latest_checkpoint(checkpoint_root, False) == str(tmp_path / "epoch_10.pt")
 
 
+def test_checkpoint_selection_treats_run_name_literally(tmp_path):
+    root = tmp_path / "run[1]" / "checkpoints"
+    sibling = tmp_path / "run1" / "checkpoints"
+    sibling.mkdir(parents=True)
+    (sibling / "epoch_99.pt").touch()
+    root.mkdir(parents=True)
+    assert main.get_latest_checkpoint(str(root), False) is None
+
+    (root / "epoch_2.pt").touch()
+    sharded = root / "epoch_10"
+    sharded.mkdir()
+    (sharded / ".metadata").touch()
+    assert main.get_latest_checkpoint(str(root), False) == str(sharded)
+    assert legacy_main.get_latest_checkpoint(str(root), False) == str(root / "epoch_2.pt")
+
+
 @pytest.mark.parametrize("entrypoint", [main, legacy_main])
 def test_remote_checkpoint_selection(entrypoint, monkeypatch):
     response = SimpleNamespace(returncode=0, stdout=b"date 100 epoch_2.pt\ndate 100 epoch_10.pt\n")
