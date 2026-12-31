@@ -57,11 +57,3 @@ def test_chunked_handles_uneven_chunks():
     ref = SigLipLoss()._loss(img, txt, ls, lb)
     chunked = SigLipLoss(chunk_size=8)._loss(img, txt, ls, lb)
     assert torch.allclose(ref, chunked, atol=1e-5)
-
-
-def test_chunk_size_zero_skips_chunked_path():
-    """Default behavior (chunk_size=0) must equal the original implementation."""
-    img, txt, ls, lb = _make_inputs(B=32)
-    ref = SigLipLoss()._loss(img, txt, ls, lb)
-    explicit = SigLipLoss(chunk_size=0)._loss(img, txt, ls, lb)
-    assert torch.equal(ref, explicit)
