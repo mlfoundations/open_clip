@@ -736,9 +736,10 @@ class HFTokenizer:
         else:
             tokens = self.tokenizer.encode(text, add_special_tokens=add_special_tokens)
 
-        if self.strip_sep_token and self.tokenizer.sep_token_id in tokens:
+        sep_token_id = self.tokenizer.sep_token_id if self.strip_sep_token else None
+        if sep_token_id is not None and sep_token_id in tokens:
             fill_id = _get_pad_fill_id(self.pad_token_id)
-            tokens = [fill_id if token == self.tokenizer.sep_token_id else token for token in tokens]
+            tokens = [fill_id if token == sep_token_id else token for token in tokens]
         return tokens
 
     def decode(
@@ -814,10 +815,11 @@ class HFTokenizer:
             input_ids = encoded.input_ids if pad else encoded["input_ids"]
             attn_mask = encoded.attention_mask.bool() if (pad and output_mask) else None
 
-            if self.strip_sep_token:
+            sep_token_id = self.tokenizer.sep_token_id if self.strip_sep_token else None
+            if sep_token_id is not None:
                 fill_id = _get_pad_fill_id(self.pad_token_id)
                 if pad:
-                    sep_positions = input_ids == self.tokenizer.sep_token_id
+                    sep_positions = input_ids == sep_token_id
                     input_ids = torch.where(
                         sep_positions,
                         torch.full_like(input_ids, fill_id),
@@ -828,7 +830,7 @@ class HFTokenizer:
                         attn_mask = attn_mask & ~sep_positions
                 else:
                     input_ids = [
-                        [fill_id if token == self.tokenizer.sep_token_id else token for token in tokens]
+                        [fill_id if token == sep_token_id else token for token in tokens]
                         for tokens in input_ids
                     ]
 
