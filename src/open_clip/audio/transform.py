@@ -175,6 +175,9 @@ class AudioPreprocess:
                 longer = True
             else:
                 raise ValueError(f"Unsupported audio truncation mode: {self.data_trunc}")
+            # Batching holds on to each crop until collation. A slice would
+            # keep every full decoded recording in the batch alive.
+            waveform = waveform.clone()
         else:
             waveform = self._fill_waveform(waveform)
             longer = False
