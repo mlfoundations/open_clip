@@ -308,11 +308,11 @@ class HFTextEncoder(nn.Module):
         for i, (_, members) in enumerate(groups):
             freeze = i < n_freeze
             for module in members:
-                for n, p in module.named_parameters():
-                    if freeze:
-                        p.requires_grad = (not freeze_layer_norm) if "LayerNorm" in n.split(".") else False
-                    else:
-                        p.requires_grad = True
+                module.requires_grad_(not freeze)
+                if freeze and not freeze_layer_norm:
+                    for submodule in module.modules():
+                        if isinstance(submodule, nn.LayerNorm):
+                            submodule.requires_grad_(True)
 
     # Names of *learned* positional / type embeddings to exclude from weight decay. They are lookup tables, not
     # content weights (the word/token table stays decayed, the usual convention), and being non-1-D they are not
