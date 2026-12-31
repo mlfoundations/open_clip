@@ -105,6 +105,8 @@ def get_latest_checkpoint(path: str, remote: bool, *, include_sharded: bool = Tr
             return None
         checkpoints = [os.path.join(path, x.split(' ')[-1]) for x in result.stdout.decode().split('\n')[:-1]]
     else:
+        # Run names such as "run[1]" are literal directory names, not glob patterns.
+        path = glob.escape(path)
         # Flat like the remote listing; recursing would also pick up _metadata_extra.pt inside sharded DCP dirs.
         checkpoints = glob.glob(os.path.join(path, '*.pt'))
         # Also find DCP checkpoint dirs (contain .metadata file from DCP)
