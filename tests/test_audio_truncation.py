@@ -34,6 +34,15 @@ def test_audio_preprocess_truncates_deterministically():
     assert "mel_fusion" not in out
 
 
+@pytest.mark.parametrize("mode", ["trunc", "rand_trunc", "fusion"])
+def test_truncated_audio_does_not_keep_full_recording(mode):
+    preprocess = make_audio_preprocess(_cfg(), data_trunc=mode)
+    clip = preprocess((_waveform(range(128)), 8))["waveform"]
+
+    assert clip.numel() == 8
+    assert clip.untyped_storage().nbytes() == clip.numel() * clip.element_size()
+
+
 def test_audio_preprocess_is_picklable():
     preprocess = make_audio_preprocess(_cfg(), data_trunc="trunc")
     restored = pickle.loads(pickle.dumps(preprocess))
