@@ -12,6 +12,7 @@ from torchvision import transforms
 
 from open_clip.model_traits import CLAP_TRAITS, CLIP_TRAITS, InputMode
 from open_clip.naflex_config import NaFlexDataConfig
+from open_clip.transform import image_transform
 from open_clip_train import audio_data, data
 from open_clip_train.legacy_data import get_data_legacy
 from open_clip_train.naflex_data import NAFLEX_AVAILABLE
@@ -85,6 +86,17 @@ def test_loaders_resolve_text_layout_without_trainer(kind, layout, loader_inputs
         assert torch.equal(batch["text_valid"], expected != tokenizer.pad_token_id)
     # Builders must not depend on, or perform, apply_model_traits' mutation of args.
     assert args.variable_text is (layout == "override")
+
+
+def test_synthetic_eval_with_default_square_resize():
+    args = parse_args(["--train-num-samples", "2", "--val-num-samples", "2", "--batch-size", "2", "--workers", "0"])
+    args.distributed = False
+    info = data.get_synthetic_dataset(
+        args, image_transform(32, is_train=False), is_train=False,
+        tokenizer=VariableTokenizer(), model_traits=CLIP_TRAITS,
+    )
+    batch = next(iter(info.dataloader))
+    assert batch["image"].shape == (2, 3, 32, 32)
 
 
 @pytest.mark.parametrize("kind", ["synthetic", "synthetic-audio"])
