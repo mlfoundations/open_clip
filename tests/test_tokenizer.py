@@ -185,3 +185,49 @@ def test_get_tokenizer_accepts_slash_model_names():
     assert dashed.context_length == 32
     assert slashed.context_length == dashed.context_length
     assert torch.equal(slashed("a photo of a cat"), dashed("a photo of a cat"))
+
+
+def test_hf_tokenizer_strip_sep_token(tmp_path):
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("tokenizers")
+    from tokenizers import Tokenizer as FastTokenizer, models, pre_tokenizers, processors
+
+    vocab = {"<unk>": 0, "<pad>": 1, "<bos>": 2, "<end>": 3, "hello": 4, "world": 5}
+
+    def _build(name, *, with_sep):
+        backend = FastTokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
+        backend.pre_tokenizer = pre_tokenizers.Whitespace()
+        backend.post_processor = processors.TemplateProcessing(
+            single="<bos> $A <end>",
+            special_tokens=[("<bos>", 2), ("<end>", 3)],
+        )
+        specials = {"unk_token": "<unk>", "pad_token": "<pad>"}
+        if with_sep:
+            specials.update(cls_token="<bos>", sep_token="<end>")
+        else:
+            specials.update(bos_token="<bos>", eos_token="<end>")
+        save_dir = tmp_path / name
+        transformers.PreTrainedTokenizerFast(tokenizer_object=backend, **specials).save_pretrained(save_dir)
+        return HFTokenizer(str(save_dir), context_length=6, strip_sep_token=True)
+
+    no_sep = _build("no_sep", with_sep=False)
+    assert no_sep.tokenizer.sep_token_id is None
+    tokens, mask = no_sep(["hello", "hello world"], output_mask=True)
+    assert torch.equal(tokens, torch.tensor([[2, 4, 3, 1, 1, 1], [2, 4, 5, 3, 1, 1]]))
+    assert torch.equal(
+        mask,
+        torch.tensor([[True, True, True, False, False, False], [True, True, True, True, False, False]]),
+    )
+    assert [t.tolist() for t in no_sep("hello", pad=False)] == [[2, 4, 3]]
+    assert no_sep.encode("hello", add_special_tokens=True) == [2, 4, 3]
+
+    with_sep = _build("with_sep", with_sep=True)
+    assert with_sep.tokenizer.sep_token_id == 3
+    tokens, mask = with_sep(["hello", "hello world"], output_mask=True)
+    assert torch.equal(tokens, torch.tensor([[2, 4, 1, 1, 1, 1], [2, 4, 5, 1, 1, 1]]))
+    assert torch.equal(
+        mask,
+        torch.tensor([[True, True, False, False, False, False], [True, True, True, False, False, False]]),
+    )
+    assert [t.tolist() for t in with_sep("hello", pad=False)] == [[2, 4, 1]]
+    assert with_sep.encode("hello", add_special_tokens=True) == [2, 4, 1]
