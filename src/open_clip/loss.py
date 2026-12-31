@@ -57,12 +57,20 @@ def gather_features(
     return _all_gather_with_grad(image_features), _all_gather_with_grad(text_features)
 
 
+def _mean_cross_entropy(logits, labels):
+    """Mean CE for contrastive pairs, all of which have a valid target."""
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        # Native NLL can overflow the sum or the weight saved for backward (pytorch/pytorch#201120).
+        return F.cross_entropy(logits, labels, reduction="none").mean(dtype=torch.float32)
+    return F.cross_entropy(logits, labels)
+
+
 class ClipLoss(nn.Module):
     """Symmetric CLIP loss over local queries and global candidates.
 
     Each rank returns its local mean. With equal per-rank batch sizes, averaging these
     losses and averaging parameter gradients across ranks gives the global-batch result.
-    The legacy local_loss and gather_with_grad arguments are accepted but ignored.
+    The legacy local_loss, gather_with_grad and cache_labels arguments are accepted but ignored.
     """
 
     def __init__(
@@ -84,27 +92,14 @@ class ClipLoss(nn.Module):
             )
         self.local_loss = True
         self.gather_with_grad = True
-        self.cache_labels = cache_labels
+        self.cache_labels = False  # retained for compatibility
         self.rank = rank
         self.world_size = world_size
         self.contrastive_loss_compute_dtype = resolve_contrastive_loss_dtype(contrastive_loss_compute_dtype)
 
-        # cache state
-        self.prev_num_logits = 0
-        self.labels = {}
-
     def get_ground_truth(self, device, num_logits) -> torch.Tensor:
-        # calculated ground-truth and cache if enabled
-        if self.prev_num_logits != num_logits or device not in self.labels:
-            labels = torch.arange(num_logits, device=device, dtype=torch.long)
-            if self.world_size > 1:
-                labels = labels + num_logits * self.rank
-            if self.cache_labels:
-                self.labels[device] = labels
-                self.prev_num_logits = num_logits
-        else:
-            labels = self.labels[device]
-        return labels
+        start = self.rank * num_logits if self.world_size > 1 else 0
+        return torch.arange(start, start + num_logits, device=device, dtype=torch.long)
 
     def get_logits(self, image_features, text_features, logit_scale, logit_bias=None):
         bias = squeeze_scalar(logit_bias) if logit_bias is not None else None
@@ -126,8 +121,8 @@ class ClipLoss(nn.Module):
         # Cast one direction at a time and keep the original logits for distillation.
         dtype = self.contrastive_loss_compute_dtype
         return (
-            F.cross_entropy(logits_per_image.to(dtype=dtype), labels) +
-            F.cross_entropy(logits_per_text.to(dtype=dtype), labels)
+            _mean_cross_entropy(logits_per_image.to(dtype=dtype), labels) +
+            _mean_cross_entropy(logits_per_text.to(dtype=dtype), labels)
         ) / 2
 
     def forward(
@@ -189,9 +184,8 @@ class CoCaLoss(ClipLoss):
             raise ValueError(f"z_loss_weight must be non-negative, got {z_loss_weight}")
         self.z_loss_weight = float(z_loss_weight)
         self.compute_dtype = resolve_caption_loss_dtype(compute_dtype)
-        # Public module used by the logits path when z-loss is disabled, so replacing it
-        # (e.g. label smoothing) keeps working in either loss-compute mode.
-        self.caption_loss = nn.CrossEntropyLoss(ignore_index=-100)
+        # Optional scalar loss override for materialized logits without z-loss.
+        self.caption_loss = None
 
     def forward(
             self,
@@ -226,10 +220,8 @@ class CoCaLoss(ClipLoss):
                 'CoCaLoss needs (logits, labels) when the model does not supply caption_loss_ce'
             if self.pad_id is not None:
                 labels = labels.masked_fill(labels == self.pad_id, -100)
-            if self.z_loss_weight == 0:
-                # Honor the public module while applying the same optional loss-logit upcast as
-                # caption_cross_entropy. Reduced diagnostics/objectives remain fp32.
-                loss_logits = logits.to(self.compute_dtype) if self.compute_dtype is not None else logits
+            if self.caption_loss is not None and self.z_loss_weight == 0:
+                loss_logits = logits.to(dtype=self.compute_dtype)
                 caption_loss_ce = self.caption_loss(loss_logits.permute(0, 2, 1), labels).float()
                 # Mean CE is NaN for all-ignored labels; match the fused path's graph-tied zero.
                 caption_loss_ce = torch.where(
@@ -238,8 +230,7 @@ class CoCaLoss(ClipLoss):
                 caption_loss_ce, caption_loss_z = caption_cross_entropy(
                     logits,
                     labels,
-                    ignore_index=-100,
-                    z_loss=True,
+                    z_loss=self.z_loss_weight > 0,
                     compute_dtype=self.compute_dtype,
                 )
         elif self.z_loss_weight and caption_loss_z is None:
@@ -267,7 +258,8 @@ class CoCaLoss(ClipLoss):
 class DistillClipLoss(ClipLoss):
 
     def dist_loss(self, teacher_logits, student_logits):
-        return -(teacher_logits.softmax(dim=1) * student_logits.log_softmax(dim=1)).sum(dim=1).mean(dim=0)
+        terms = teacher_logits.softmax(dim=1) * student_logits.log_softmax(dim=1)
+        return -terms.sum(dim=1, dtype=torch.promote_types(terms.dtype, torch.float32)).mean(dim=0)
 
     def forward(
             self,
@@ -413,7 +405,7 @@ class SigLipLoss(nn.Module):
             chunk_size: int = 0,
     ):
         super().__init__()
-        self.cache_labels = cache_labels
+        self.cache_labels = False  # retained for compatibility
         self.rank = rank
         self.world_size = world_size
         dist_impl = dist_impl or 'gather'
@@ -434,11 +426,8 @@ class SigLipLoss(nn.Module):
         self.dist_impl = dist_impl
         self.chunk_size = chunk_size
 
-        # cache state FIXME cache not currently used, worthwhile?
-        self.prev_num_logits = 0
-        self.labels = {}
-
     def get_ground_truth(self, device, dtype, num_logits, negative_only=False) -> torch.Tensor:
+        """Explicit targets for external callers. The loss applies the signs directly to the logits."""
         labels = -torch.ones((num_logits, num_logits), device=device, dtype=dtype)
         if not negative_only:
             labels = 2 * torch.eye(num_logits, device=device, dtype=dtype) + labels
@@ -453,21 +442,9 @@ class SigLipLoss(nn.Module):
     def _loss(self, image_features, text_features, logit_scale, logit_bias=None, negative_only=False):
         if self.chunk_size > 0:
             return self._chunked_loss(image_features, text_features, logit_scale, logit_bias, negative_only)
-        logits = self.get_logits(image_features, text_features, logit_scale, logit_bias)
-        # Keep the reduction in fp32.  SigLIP sums B x N binary losses, so an
-        # fp16/bfloat16 reduction can overflow for otherwise perfectly valid
-        # large-batch logits (the per-pair values are finite).  Upcasting the
-        # logits also gives logsigmoid a stable accumulation dtype while the
-        # feature projection above remains in the model/autocast dtype.
-        logits = logits.float()
-        labels = self.get_ground_truth(
-            image_features.device,
-            logits.dtype,
-            image_features.shape[0],
-            negative_only=negative_only,
-        )
-        loss = -F.logsigmoid(labels * logits).sum() / image_features.shape[0]
-        return loss
+        return self._loss_chunk(
+            image_features, text_features, logit_scale, logit_bias, 0, negative_only,
+        ) / image_features.shape[0]
 
     def _chunked_loss(self, image_features, text_features, logit_scale, logit_bias=None, negative_only=False):
         """Memory-efficient loss that chunks the logit computation.
@@ -477,10 +454,6 @@ class SigLipLoss(nn.Module):
         so earlier chunks' logits do not remain live until the final reduction.
         This trades additional computation for memory; feature storage is unchanged.
         Useful when per-device batch is large (e.g. B > 4096).
-
-        Uses softplus(logits) for negatives and softplus(-logits) for diagonal
-        positives. Flip the diagonal before softplus to avoid cancellation
-        from subtracting positive logits after reduction, without a labels tensor.
         """
         B = image_features.shape[0]
         chunk_size = min(self.chunk_size, B)
@@ -507,11 +480,10 @@ class SigLipLoss(nn.Module):
         return total_loss / B
 
     def _loss_chunk(self, image_features, text_features, logit_scale, logit_bias, start, negative_only):
-        logits = self.get_logits(image_features, text_features, logit_scale, logit_bias)
-        # A chunk's fp16 reduction can overflow before being added to the fp32 total.
-        logits = logits.float()
+        # Sum in fp32 for both a whole block and a checkpointed chunk.
+        logits = self.get_logits(image_features, text_features, logit_scale, logit_bias).float()
         if not negative_only:
-            # Logits are a fresh temporary; flipping their diagonal gives stable positive losses.
+            # softplus(-x) for positives, softplus(x) for negatives. The logits are a fresh temporary.
             logits.diagonal(offset=start).neg_()
         return F.softplus(logits).sum()
 

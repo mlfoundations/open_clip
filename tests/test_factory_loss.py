@@ -115,7 +115,7 @@ def test_incompatible_loss_options_rejected(loss_type, options):
 def test_standalone_distributed_options(loss_type):
     options = dict(pad_id=None) if loss_type == "coca" else {}
     loss = create_loss(loss_type, rank=1, world_size=2, cache_labels=True, **options)
-    assert (loss.rank, loss.world_size, loss.cache_labels) == (1, 2, True)
+    assert (loss.rank, loss.world_size) == (1, 2)
 
 
 @pytest.mark.parametrize("traits,siglip,expected_class", [
@@ -141,7 +141,7 @@ def test_legacy_adapter_selects_and_translates_only_relevant_options(traits, sig
     if expected_class is GenLipLoss:
         assert loss.z_loss_weight == 0.2 and loss.compute_dtype is None
     else:
-        assert (loss.rank, loss.world_size, loss.cache_labels) == (1, 2, True)
+        assert (loss.rank, loss.world_size) == (1, 2)
         if expected_class is SigLipLoss:
             assert loss.dist_impl == "gather"
         else:

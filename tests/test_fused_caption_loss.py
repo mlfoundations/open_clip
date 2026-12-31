@@ -384,6 +384,21 @@ def test_coca_loss_module_replacement_honored(compute_mode):
     torch.testing.assert_close(smoothed['caption_loss'], expected)
 
 
+def test_coca_fp16_caption_reduction():
+    # 65,536 valid labels overflow both the fp16 sum and the count saved for backward.
+    logits = torch.zeros(1024, 65, 4, dtype=torch.float16, requires_grad=True)
+    labels = torch.ones(1024, 65, dtype=torch.long)
+    labels[:, -1] = -100
+    features = torch.ones(1024, 1)
+    loss_fn = loss_module.CoCaLoss(caption_loss_weight=1., clip_loss_weight=0., compute_dtype="model")
+    _, loss = loss_fn(features, features, logits, labels, torch.tensor(1.))
+    expected = F.cross_entropy(logits.float().flatten(0, 1), labels.flatten())
+    torch.testing.assert_close(loss, expected, rtol=1e-3, atol=0)
+    grad, = torch.autograd.grad(loss, logits)
+    ref_grad, = torch.autograd.grad(expected, logits)
+    torch.testing.assert_close(grad, ref_grad, rtol=1e-2, atol=0)
+
+
 def test_coca_loss_dual_mode():
     """CoCaLoss accepts either (logits, labels) or precomputed caption CE/z components."""
     from open_clip.loss import CoCaLoss
