@@ -761,7 +761,7 @@ def parse_args(args):
         default="model",
         help="Contrastive CE compute mode for CLIP/CoCa/distillation losses. model preserves the logits "
              "dtype and ambient autocast policy (the default); float32 explicitly upcasts contrastive "
-             "logits to float32 before cross-entropy."
+             "logits to float32 before cross-entropy. Both modes reduce low-precision losses in float32."
     )
     parser.add_argument(
         "--caption-loss-chunk-size",

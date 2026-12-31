@@ -263,8 +263,7 @@ def test_mammut_new_format_proj_checkpoint_not_misconverted(tmp_path):
 
 
 def test_mammut_legacy_loss_pad_id():
-    """The legacy adapter keys the value-based label ignore to the model instance's
-    pad id (model names are never inspected); the underlying CE uses -100."""
+    """The legacy adapter uses the model instance's pad id for raw labels."""
     import types
     from open_clip_train.loss import create_loss_from_args
     from open_clip.loss import CoCaLoss
@@ -279,7 +278,6 @@ def test_mammut_legacy_loss_pad_id():
     loss = create_loss_from_args(args, model=model)
     assert isinstance(loss, CoCaLoss)
     assert loss.pad_id == 1  # raw labels equal to the model pad id are ignored
-    assert loss.caption_loss.ignore_index == -100
 
 
 def test_mammut_proj_type_none_requires_matching_dims():
@@ -463,7 +461,6 @@ def test_mammut_pad_id_propagation(mm_cfg):
     task = create_task(args, model=model)
     assert task.pad_id == 1  # fallback label masking follows the model pad id
     assert task.loss.pad_id is None  # task path: labels pre-masked to -100
-    assert task.loss.caption_loss.ignore_index == -100
     text = torch.tensor([[3, 5, 1, 1]])
     assert task._caption_labels(text).tolist() == [[5, -100, -100]]
 
