@@ -116,7 +116,7 @@ See full english [metrics](https://huggingface.co/laion/CLIP-ViT-H-14-frozen-xlm
 On zero shot classification on imagenet with translated prompts this model reaches:
 
 - 56% in italian (vs 21% for https://github.com/clip-italian/clip-italian)
-- 53% in japanese (vs 54.6% for https://github.com/rinnakk/japanese-clip)
+- 53% in japanese (vs 54.6% for Japanese CLIP by rinna)
 - 55.7% in chinese (to be compared with https://github.com/OFA-Sys/Chinese-CLIP)
 
 #### YFCC-15M
