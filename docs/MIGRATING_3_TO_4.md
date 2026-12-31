@@ -17,6 +17,8 @@ OpenCLIP 4.x moves training onto a new stack, organized around `TrainingTask` wr
 
 ## Breaking changes: Python API
 
+- Built-in contrastive and distillation losses now reduce FP16/BF16 values in FP32 and return FP32 scalars. `--contrastive-loss-compute-dtype model` (the default) preserves the logits dtype and autocast policy. Use `float32` to upcast contrastive logits before cross-entropy.
+- `CoCaLoss.caption_loss` now defaults to `None` to use the shared caption cross-entropy. You can still assign a custom loss for materialized logits with z-loss disabled. It receives `[B, V, L]` logits and `[B, L]` targets with ignored positions marked `-100`, and handles its own scalar reduction.
 - `trace_model` removed from the top-level `open_clip` namespace
 - `load_openai_model`, `list_openai_models`, and `build_model_from_openai_state_dict` removed. Original-OpenAI weights are still loadable through the standard `create_model_from_pretrained(..., pretrained='openai')` path, which now routes through HuggingFace Hub (`timm/*_clip.openai`) instead of `torch.jit.load` on `openaipublic.azureedge.net` archives. Removing the JIT path closes an arbitrary-code-execution surface (JIT archives can ship pickled code).
 - Training pipeline wraps `model + loss` in a `TrainingTask` subclass (`CLIPTask`, `SigLIPTask`, `CoCaTask`, `DistillCLIPTask`, `CLAPTask`). Code that previously called `train_one_epoch(model, loss, ...)` or `evaluate(model, ...)` directly should switch to passing a task. Tasks construct their own losses; `create_loss("clip", ...)` is available for standalone training loops (see below).

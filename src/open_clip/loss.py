@@ -57,6 +57,14 @@ def gather_features(
     return _all_gather_with_grad(image_features), _all_gather_with_grad(text_features)
 
 
+def _mean_cross_entropy(logits, labels):
+    """Mean CE for contrastive pairs, all of which have a valid target."""
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        # Native NLL can overflow the sum or the weight saved for backward (pytorch/pytorch#201120).
+        return F.cross_entropy(logits, labels, reduction="none").mean(dtype=torch.float32)
+    return F.cross_entropy(logits, labels)
+
+
 class ClipLoss(nn.Module):
     """Symmetric CLIP loss over local queries and global candidates.
 
@@ -126,8 +134,8 @@ class ClipLoss(nn.Module):
         # Cast one direction at a time and keep the original logits for distillation.
         dtype = self.contrastive_loss_compute_dtype
         return (
-            F.cross_entropy(logits_per_image.to(dtype=dtype), labels) +
-            F.cross_entropy(logits_per_text.to(dtype=dtype), labels)
+            _mean_cross_entropy(logits_per_image.to(dtype=dtype), labels) +
+            _mean_cross_entropy(logits_per_text.to(dtype=dtype), labels)
         ) / 2
 
     def forward(
@@ -189,9 +197,8 @@ class CoCaLoss(ClipLoss):
             raise ValueError(f"z_loss_weight must be non-negative, got {z_loss_weight}")
         self.z_loss_weight = float(z_loss_weight)
         self.compute_dtype = resolve_caption_loss_dtype(compute_dtype)
-        # Public module used by the logits path when z-loss is disabled, so replacing it
-        # (e.g. label smoothing) keeps working in either loss-compute mode.
-        self.caption_loss = nn.CrossEntropyLoss(ignore_index=-100)
+        # Optional scalar loss override for materialized logits without z-loss.
+        self.caption_loss = None
 
     def forward(
             self,
@@ -226,10 +233,8 @@ class CoCaLoss(ClipLoss):
                 'CoCaLoss needs (logits, labels) when the model does not supply caption_loss_ce'
             if self.pad_id is not None:
                 labels = labels.masked_fill(labels == self.pad_id, -100)
-            if self.z_loss_weight == 0:
-                # Honor the public module while applying the same optional loss-logit upcast as
-                # caption_cross_entropy. Reduced diagnostics/objectives remain fp32.
-                loss_logits = logits.to(self.compute_dtype) if self.compute_dtype is not None else logits
+            if self.caption_loss is not None and self.z_loss_weight == 0:
+                loss_logits = logits.to(dtype=self.compute_dtype)
                 caption_loss_ce = self.caption_loss(loss_logits.permute(0, 2, 1), labels).float()
                 # Mean CE is NaN for all-ignored labels; match the fused path's graph-tied zero.
                 caption_loss_ce = torch.where(
@@ -238,8 +243,7 @@ class CoCaLoss(ClipLoss):
                 caption_loss_ce, caption_loss_z = caption_cross_entropy(
                     logits,
                     labels,
-                    ignore_index=-100,
-                    z_loss=True,
+                    z_loss=self.z_loss_weight > 0,
                     compute_dtype=self.compute_dtype,
                 )
         elif self.z_loss_weight and caption_loss_z is None:
@@ -267,7 +271,8 @@ class CoCaLoss(ClipLoss):
 class DistillClipLoss(ClipLoss):
 
     def dist_loss(self, teacher_logits, student_logits):
-        return -(teacher_logits.softmax(dim=1) * student_logits.log_softmax(dim=1)).sum(dim=1).mean(dim=0)
+        terms = teacher_logits.softmax(dim=1) * student_logits.log_softmax(dim=1)
+        return -terms.sum(dim=1, dtype=torch.promote_types(terms.dtype, torch.float32)).mean(dim=0)
 
     def forward(
             self,

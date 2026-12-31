@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from tqdm import tqdm
 
 from open_clip import get_input_dtype
+from open_clip.loss import _mean_cross_entropy
 from open_clip_train.precision import get_autocast
 
 
@@ -66,13 +67,7 @@ def contrastive_eval_loss(logits):
     """Symmetric validation CE with at least fp32 reduction and accumulation."""
     labels = torch.arange(logits.shape[0], device=logits.device)
 
-    def mean_ce(scores):
-        if scores.dtype in (torch.float16, torch.bfloat16):
-            # Upcast the per-example losses before summing, without copying the full score matrix.
-            return F.cross_entropy(scores, labels, reduction="none").float().mean()
-        return F.cross_entropy(scores, labels)
-
-    return (mean_ce(logits) + mean_ce(logits.t())) / 2
+    return (_mean_cross_entropy(logits, labels) + _mean_cross_entropy(logits.t(), labels)) / 2
 
 
 def text_valid_mask(texts, text_valid=None, pad_id=0):
