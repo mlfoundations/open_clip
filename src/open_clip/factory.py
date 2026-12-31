@@ -1041,15 +1041,6 @@ def _set_model_device_and_precision(
         model.to(device=device)
 
 
-def _use_loss_label_cache(args):
-    # Task/step compile captures the loss module. Avoid mutable label-cache
-    # state inside compiled regions; arange is cheap enough.
-    return not (
-        getattr(args, "torchcompile", False)
-        and getattr(args, "torchcompile_strategy", "task") in ("task", "step")
-    )
-
-
 _UNSET_PAD_ID = object()
 
 
@@ -1078,7 +1069,7 @@ def create_loss(
             ``"genlip"`` (also GenLAP). These select loss contracts, not model architectures.
         local_loss: Compatibility argument. CLIP losses always use local queries.
         gather_with_grad: Compatibility argument. CLIP losses always gather with gradients.
-        cache_labels: Cache contrastive labels; disable when compiling a region containing the loss.
+        cache_labels: Compatibility argument. Contrastive labels are no longer cached.
         rank: Distributed rank for contrastive losses.
         world_size: Distributed world size for contrastive losses.
         caption_loss_weight: Caption CE weight for coca.
@@ -1181,10 +1172,7 @@ def create_task(args, model, dist_model=None, naflex_data_config=None):
 
     options = {} if task_cls in (GenLipTask, GenLapTask) else dict(rank=args.rank, world_size=args.world_size)
     if task_cls in (CLIPTask, CLAPTask, DistillCLIPTask, CoCaTask):
-        options.update(
-            cache_labels=_use_loss_label_cache(args),
-            contrastive_loss_compute_dtype=getattr(args, 'contrastive_loss_compute_dtype', 'model'),
-        )
+        options['contrastive_loss_compute_dtype'] = getattr(args, 'contrastive_loss_compute_dtype', 'model')
     if task_cls in (CoCaTask, GenLipTask, GenLapTask):
         options.update(
             caption_z_loss_weight=getattr(args, 'caption_z_loss_weight', 0.0),

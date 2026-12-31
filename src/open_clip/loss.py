@@ -70,7 +70,7 @@ class ClipLoss(nn.Module):
 
     Each rank returns its local mean. With equal per-rank batch sizes, averaging these
     losses and averaging parameter gradients across ranks gives the global-batch result.
-    The legacy local_loss and gather_with_grad arguments are accepted but ignored.
+    The legacy local_loss, gather_with_grad and cache_labels arguments are accepted but ignored.
     """
 
     def __init__(
@@ -92,27 +92,14 @@ class ClipLoss(nn.Module):
             )
         self.local_loss = True
         self.gather_with_grad = True
-        self.cache_labels = cache_labels
+        self.cache_labels = False  # retained for compatibility
         self.rank = rank
         self.world_size = world_size
         self.contrastive_loss_compute_dtype = resolve_contrastive_loss_dtype(contrastive_loss_compute_dtype)
 
-        # cache state
-        self.prev_num_logits = 0
-        self.labels = {}
-
     def get_ground_truth(self, device, num_logits) -> torch.Tensor:
-        # calculated ground-truth and cache if enabled
-        if self.prev_num_logits != num_logits or device not in self.labels:
-            labels = torch.arange(num_logits, device=device, dtype=torch.long)
-            if self.world_size > 1:
-                labels = labels + num_logits * self.rank
-            if self.cache_labels:
-                self.labels[device] = labels
-                self.prev_num_logits = num_logits
-        else:
-            labels = self.labels[device]
-        return labels
+        start = self.rank * num_logits if self.world_size > 1 else 0
+        return torch.arange(start, start + num_logits, device=device, dtype=torch.long)
 
     def get_logits(self, image_features, text_features, logit_scale, logit_bias=None):
         bias = squeeze_scalar(logit_bias) if logit_bias is not None else None

@@ -177,6 +177,17 @@ def test_clip_loss_distributed_matches_full_batch(monkeypatch):
     torch.testing.assert_close(torch.autograd.grad(actual, inputs), torch.autograd.grad(reference, inputs))
 
 
+def test_clip_loss_reusable_after_inference():
+    loss = loss_module.ClipLoss(cache_labels=True)
+    features = torch.eye(3)
+    scale = torch.tensor(1.)
+    with torch.inference_mode():
+        loss(features, features, scale)
+    images = features.clone().requires_grad_()
+    loss(images, features, scale).backward()
+    assert torch.isfinite(images.grad).all()
+
+
 def test_clip_loss_legacy_flags_keep_local_logits_and_bias(monkeypatch):
     image, text = torch.randn(2, 6, 8)
     monkeypatch.setattr(loss_module, "gather_features", lambda *args: (image, text))
