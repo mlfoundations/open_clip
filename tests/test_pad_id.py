@@ -267,6 +267,20 @@ def test_use_pad_mask_ignored_warnings():
         _tiny_mammut(pool_type='avg_all', use_pad_mask=False)
 
 
+def test_caption_eval_chunks_weight_by_valid_tokens(monkeypatch):
+    from open_clip_train import eval_utils
+
+    # The middle chunk is entirely padding and the final chunk is shorter.
+    texts = torch.tensor([[1, 2, 3, 4], [1, 3, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0], [1, 3, 2, 0]])
+    logits = torch.randn(5, 4, 8, generator=torch.Generator().manual_seed(7)).half()
+    expected = torch.nn.functional.cross_entropy(
+        logits[:, :-1].float().transpose(1, 2), texts[:, 1:], ignore_index=0,
+    )
+    monkeypatch.setattr(eval_utils, "_MAX_CAPTION_LOGITS", 2 * 3 * 8)
+    actual = eval_utils.maybe_compute_generative_loss({"logits": logits}, texts=texts)
+    torch.testing.assert_close(actual, expected)
+
+
 def test_maybe_compute_generative_loss_respects_pad_id():
     from open_clip_train.train import maybe_compute_generative_loss
 
