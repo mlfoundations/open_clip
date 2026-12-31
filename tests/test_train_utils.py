@@ -1,5 +1,6 @@
 """Public trainer helper behavior across current and legacy import paths."""
 import logging
+import multiprocessing
 import pickle
 import random
 from types import SimpleNamespace
@@ -138,6 +139,27 @@ def test_remote_checkpoint_selection(entrypoint, monkeypatch):
     assert entrypoint.get_latest_checkpoint("s3://bucket/run", True) == "s3://bucket/run/epoch_10.pt"
     response.returncode = 1
     assert entrypoint.get_latest_checkpoint("s3://bucket/run", True) is None
+
+
+@pytest.mark.parametrize("entrypoint", [main, legacy_main])
+def test_final_remote_sync_after_crash(entrypoint, tmp_path, monkeypatch):
+    monkeypatch.setattr(entrypoint, "setup_logging", lambda *args, **kwargs: None)
+    data = tmp_path / "data.tsv"
+    data.write_text(f"filepath\ttitle\n{tmp_path / 'missing.png'}\tcaption\n")
+    children = multiprocessing.active_children()
+    with pytest.raises(FileNotFoundError, match="missing.png"):
+        entrypoint.main([
+            "--model", "ViT-S-32", "--device", "cpu", "--precision", "fp32", "--workers", "0", "--batch-size", "1",
+            "--dataset-type", "csv", "--train-data", str(data), "--logs", str(tmp_path / "logs"), "--name", "run",
+            "--remote-sync", str(tmp_path / "backup"), "--remote-sync-protocol", "fsspec",
+        ])
+    workers = [child for child in multiprocessing.active_children() if child not in children]
+    for worker in workers:
+        worker.terminate()
+        worker.join()
+    assert not workers
+    # Written after the sync at startup.
+    assert (tmp_path / "backup" / "run" / "params.txt").exists()
 
 
 @pytest.mark.parametrize("variable", [False, True])

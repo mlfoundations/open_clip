@@ -63,6 +63,15 @@ def start_sync_process(sync_every, local_dir, remote_dir, protocol):
     p = multiprocessing.Process(target=keep_running_remote_sync, args=(sync_every, local_dir, remote_dir, protocol))
     return p
 
+def finish_remote_sync(remote_sync_process, local_dir, remote_dir, protocol):
+    _logger.info('Final remote sync.')
+    remote_sync_process.terminate()
+    remote_sync_process.join()
+    if remote_sync(local_dir, remote_dir, protocol):
+        _logger.info('Final remote sync successful.')
+    else:
+        _logger.info('Final remote sync failed.')
+
 # Note: we are not currently using this save function.
 def pt_save(pt_obj, file_path):
     of = fsspec.open(file_path, "wb")

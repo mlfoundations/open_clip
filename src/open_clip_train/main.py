@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import logging
 import os
@@ -44,7 +45,9 @@ from open_clip_train.logger import setup_logging
 from open_clip_train.optim import OptimizerCfg, create_optimizer
 from open_clip_train.params import parse_args, apply_model_traits
 from open_clip_train.utils import random_seed, torch_compile_kwargs
-from open_clip_train.file_utils import copy_codebase, get_latest_checkpoint, start_sync_process, remote_sync
+from open_clip_train.file_utils import (
+    copy_codebase, finish_remote_sync, get_latest_checkpoint, start_sync_process, remote_sync,
+)
 from open_clip_train.scheduler import cosine_lr, const_lr, const_lr_cooldown, tensorize_learning_rate
 from open_clip_train.train import (
     TrainState,
@@ -71,6 +74,12 @@ def _create_grad_scaler(precision: str, device):
 
 
 def main(args):
+    # Callbacks also run when training or evaluation raises.
+    with contextlib.ExitStack() as on_exit:
+        return _main(args, on_exit)
+
+
+def _main(args, on_exit):
     args = parse_args(args)
 
     if torch.cuda.is_available():
@@ -198,7 +207,6 @@ def main(args):
         copy_codebase(args)
 
     # start the sync proces if remote-sync is not None
-    remote_sync_process = None
     if is_master(args) and args.remote_sync is not None:
         # first make sure it works
         result = remote_sync(
@@ -219,6 +227,13 @@ def main(args):
             args.remote_sync_protocol
         )
         remote_sync_process.start()
+        on_exit.callback(
+            finish_remote_sync,
+            remote_sync_process,
+            os.path.join(args.logs, args.name),
+            os.path.join(args.remote_sync, args.name),
+            args.remote_sync_protocol,
+        )
 
     if args.precision == 'fp16':
         _logger.warning(
@@ -750,20 +765,6 @@ def main(args):
     if wb is not None and is_master(args):
         wb.finish()
 
-    # run a final sync.
-    if remote_sync_process is not None:
-        _logger.info('Final remote sync.')
-        remote_sync_process.terminate()
-        result = remote_sync(
-            os.path.join(args.logs, args.name), 
-            os.path.join(args.remote_sync, args.name), 
-            args.remote_sync_protocol
-        )
-        if result:
-            _logger.info('Final remote sync successful.')
-        else:
-            _logger.info('Final remote sync failed.')
-    
 
 if __name__ == "__main__":
     main(sys.argv[1:])
