@@ -21,7 +21,6 @@ import torch
 
 # https://stackoverflow.com/q/62691279
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-_nltk_init = False
 
 DEFAULT_CONTEXT_LENGTH = 77  # default context length for OpenAI CLIP
 
@@ -262,6 +261,16 @@ def canonicalize_text(
 
 
 class SimpleTokenizer(object):
+    """Reference implementation of the original OpenAI CLIP tokenizer.
+
+    Keep this implementation simple and compatible with existing checkpoints. Prefer a separate
+    tokenizer backend for performance optimizations or more elaborate special-token handling.
+
+    ``additional_special_tokens`` accepts distinct, whitespace-free printable ASCII markers such as
+    ``[MASK]`` and ``<|image|>``. Their IDs exceed EOT, so models using them need an expanded
+    embedding table and a pooling strategy that does not rely on EOT having the highest ID.
+    """
+
     def __init__(
             self,
             bpe_path: str = default_bpe(),
@@ -281,12 +290,26 @@ class SimpleTokenizer(object):
             vocab.append(''.join(merge))
         special_tokens = ['<start_of_text>', '<end_of_text>']
         if additional_special_tokens:
-            special_tokens += additional_special_tokens
+            reserved = set(vocab + special_tokens)
+            for token in additional_special_tokens:
+                # Markers must survive byte encoding and the decoder's end-of-word replacement.
+                if not isinstance(token, str) or not re.fullmatch(r'[!-~]+', token) or '</w>' in token:
+                    raise ValueError(
+                        f"Invalid additional_special_tokens entry {token!r}. "
+                        "Use printable ASCII without whitespace or '</w>'.")
+                key = token.lower() if clean == 'lower' else token
+                if token in reserved or key in reserved:
+                    raise ValueError(f"additional_special_tokens entry {token!r} conflicts with an existing token")
+                reserved.update((token, key))
+                special_tokens.append(token)
         vocab.extend(special_tokens)
         self.encoder = dict(zip(vocab, range(len(vocab))))
         self.decoder = {v: k for k, v in self.encoder.items()}
         self.bpe_ranks = dict(zip(merges, range(len(merges))))
         self.cache = {t:t for t in special_tokens}
+        if clean == 'lower':
+            for t in special_tokens:
+                self.cache.setdefault(t.lower(), t)
         special = "|".join(re.escape(t) for t in special_tokens)
         self.pat = re.compile(
             special + r"""|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+""",
@@ -555,18 +578,11 @@ def syntax_mask_tokenize(
         add_special_tokens: bool = True,
         output_mask: bool = False,
 ) -> Union[torch.LongTensor, Tuple[torch.LongTensor, torch.Tensor]]:
-    """ Returns the tokenized representation of given input string(s).
-    Apply syntax masking before tokenize.
-    """
+    """Apply syntax masking before tokenization. See docs/clipa.md for NLTK data setup."""
+    import nltk
+
     if isinstance(texts, str):
         texts = [texts]
-    import nltk
-    global _nltk_init
-    if not _nltk_init:
-        # run them for the first time
-        nltk.download('punkt')
-        nltk.download('averaged_perceptron_tagger')
-        _nltk_init = True
 
     def get_order(x):
         if x.startswith('NN'):

@@ -71,11 +71,12 @@ def get_wds_dataset_legacy(args, preprocess_img, is_train, epoch=0, floor=False,
     image_key = getattr(args, 'image_key', DEFAULT_IMAGE_KEY) or DEFAULT_IMAGE_KEY
     text_key = getattr(args, 'text_key', 'txt') or 'txt'
     json_text_key = getattr(args, 'json_text_key', None)
+    valid_sample = FilterValidSample(text_key=text_key, json_text_key=json_text_key or None, image_key=image_key)
     if json_text_key:
         pipeline.extend([
-            wds.select(FilterValidSample(json_text_key=json_text_key, image_key=image_key)),
+            wds.select(valid_sample),
             wds.decode("pilrgb", handler=log_and_continue),
-            wds.rename(image=image_key, text="json", keep=False),
+            wds.rename(image=valid_sample.image_keys, text="json", keep=False),
             wds.map_dict(
                 text=JsonCaptionExtractor(json_text_key, sample_probs=getattr(args, 'json_text_key_probs', None)),
                 handler=log_and_continue,
@@ -84,9 +85,9 @@ def get_wds_dataset_legacy(args, preprocess_img, is_train, epoch=0, floor=False,
         ])
     else:
         pipeline.extend([
-            wds.select(FilterValidSample(text_key=text_key, image_key=image_key)),
+            wds.select(valid_sample),
             wds.decode("pilrgb", handler=log_and_continue),
-            wds.rename(image=image_key, text=text_key, keep=False),
+            wds.rename(image=valid_sample.image_keys, text=valid_sample.text_keys, keep=False),
             wds.select(FilterNonEmptyText()),
         ])
 

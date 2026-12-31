@@ -79,7 +79,8 @@ def test_default_chunked_clip_metrics_match_full_matrix_metrics():
     _assert_metrics_close(actual, expected)
 
 
-def test_feature_list_chunked_metrics_match_full_matrix_metrics():
+@pytest.mark.parametrize("image_input,text_input", [(list, list), (iter, list), (list, iter), (iter, iter)])
+def test_feature_chunked_metrics_match_full_matrix_metrics(image_input, text_input):
     from open_clip_train.metrics import get_clip_metrics
 
     image_features, text_features = _features(num_items=19, dim=8)
@@ -88,8 +89,8 @@ def test_feature_list_chunked_metrics_match_full_matrix_metrics():
     text_chunks = [text_features[:5], text_features[5:11], text_features[11:]]
 
     actual = get_clip_metrics(
-        image_features=image_chunks,
-        text_features=text_chunks,
+        image_features=image_input(image_chunks),
+        text_features=text_input(text_chunks),
         logit_scale=logit_scale,
         retrieval_chunk_size=4,
     )
@@ -137,6 +138,56 @@ def test_chunked_metrics_match_full_matrix_tie_ranking():
     expected = _full_matrix_metrics(image_features, text_features, logit_scale)
 
     _assert_metrics_close(actual, expected)
+
+
+@pytest.mark.parametrize("chunk_size", [2, 3, 5])
+def test_paired_retrieval_ranks_break_partial_ties_by_global_index(chunk_size):
+    from open_clip_train.metrics import _paired_retrieval_ranks
+
+    # Repeated embeddings tie both within a chunk and across chunk boundaries.
+    features = torch.eye(2)
+    image_features = features[[0, 1, 0, 1, 0]]
+    text_features = features[[0, 0, 0, 1, 1]]
+
+    i2t, t2i = _paired_retrieval_ranks(image_features, text_features, 1.0, chunk_size)
+
+    np.testing.assert_array_equal(i2t, [0, 3, 2, 0, 4])
+    np.testing.assert_array_equal(t2i, [0, 3, 1, 1, 4])
+
+
+@pytest.mark.parametrize("chunk_size", [0, 2, 3])
+def test_paired_retrieval_ranks_put_nan_pairs_last(chunk_size):
+    from open_clip_train.metrics import _paired_retrieval_ranks
+
+    image_features = torch.eye(5)
+    text_features = torch.eye(5)
+    image_features[1] = float("nan")
+    text_features[3] = float("nan")
+
+    i2t, t2i = _paired_retrieval_ranks(image_features, text_features, 1.0, chunk_size)
+
+    np.testing.assert_array_equal(i2t, [0, 4, 0, 4, 0])
+    np.testing.assert_array_equal(t2i, [0, 4, 0, 4, 0])
+
+
+@pytest.mark.parametrize("nan_input", ["features", "logit_scale"])
+def test_clip_metrics_of_nan_model_have_no_recall(nan_input):
+    from open_clip_train.metrics import get_clip_metrics
+
+    image_features, text_features = _features(num_items=20)
+    logit_scale = torch.tensor(5.0)
+    if nan_input == "features":
+        image_features = image_features * float("nan")
+        text_features = text_features * float("nan")
+    else:
+        logit_scale = torch.tensor(float("nan"))
+
+    metrics = get_clip_metrics(image_features, text_features, logit_scale, retrieval_chunk_size=8)
+
+    for name in ("image_to_text", "text_to_image"):
+        assert metrics[f"{name}_mean_rank"] == 20
+        for k in [1, 5, 10]:
+            assert metrics[f"{name}_R@{k}"] == 0
 
 
 def test_zero_chunk_size_matches_chunked_metrics():

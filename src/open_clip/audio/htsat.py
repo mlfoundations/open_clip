@@ -18,7 +18,7 @@ import torch.utils.checkpoint as checkpoint
 import random
 
 from .dsp import LogMelFrontend, SpecAugmentation
-from .fusion import iAFF, AFF, DAF
+from .fusion import AFF
 
 
 def _drop_legacy_htsat_frontend_keys(
@@ -117,7 +117,6 @@ class PatchEmbed(nn.Module):
             flatten=True,
             patch_stride=16,
             enable_fusion=False,
-            fusion_type="None",
     ):
         super().__init__()
         img_size = to_2tuple(img_size)
@@ -133,17 +132,13 @@ class PatchEmbed(nn.Module):
         self.embed_dim = embed_dim
 
         self.enable_fusion = enable_fusion
-        self.fusion_type = fusion_type
 
         padding = ((patch_size[0] - patch_stride[0]) // 2, (patch_size[1] - patch_stride[1]) // 2)
 
-        if (self.enable_fusion) and (self.fusion_type == "channel_map"):
-            self.proj = nn.Conv2d(in_chans * 4, embed_dim, kernel_size=patch_size, stride=patch_stride, padding=padding)
-        else:
-            self.proj = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_stride, padding=padding)
+        self.proj = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_stride, padding=padding)
         self.norm = norm_layer(embed_dim) if norm_layer else nn.Identity()
 
-        if (self.enable_fusion) and (self.fusion_type in ["daf_2d", "aff_2d", "iaff_2d"]):
+        if self.enable_fusion:
             self.mel_conv2d = nn.Conv2d(
                 in_chans,
                 embed_dim,
@@ -151,15 +146,10 @@ class PatchEmbed(nn.Module):
                 stride=(patch_stride[0], patch_stride[1] * 3),
                 padding=padding,
             )
-            if self.fusion_type == "daf_2d":
-                self.fusion_model = DAF()
-            elif self.fusion_type == "aff_2d":
-                self.fusion_model = AFF(channels=embed_dim, type="2D")
-            elif self.fusion_type == "iaff_2d":
-                self.fusion_model = iAFF(channels=embed_dim, type="2D")
+            self.fusion_model = AFF(channels=embed_dim)
 
     def forward(self, x, longer_idx=None):
-        if (self.enable_fusion) and (self.fusion_type in ["daf_2d", "aff_2d", "iaff_2d"]):
+        if self.enable_fusion:
             global_x = x[:, 0:1, :, :]
 
             # global processing
@@ -768,10 +758,12 @@ class HTSATEncoder(nn.Module):
             norm_before_mlp="ln",
             config=None,
             enable_fusion=False,
-            fusion_type="None",
+            fusion_type="aff_2d",
             **kwargs,
     ):
         super().__init__()
+        if enable_fusion and fusion_type != "aff_2d":
+            raise ValueError(f"Unsupported HTSAT fusion_type {fusion_type!r}; only 'aff_2d' is supported.")
 
         self.config = config
         self.spec_size = spec_size
@@ -802,7 +794,6 @@ class HTSATEncoder(nn.Module):
         self.use_checkpoint = use_checkpoint
 
         self.enable_fusion = enable_fusion
-        self.fusion_type = fusion_type
 
         #  process mel-spec ; used only once
         self.freq_ratio = self.spec_size // self.config.mel_bins
@@ -846,7 +837,6 @@ class HTSATEncoder(nn.Module):
             norm_layer=self.norm_layer,
             patch_stride=patch_stride,
             enable_fusion=self.enable_fusion,
-            fusion_type=self.fusion_type,
         )
 
         num_patches = self.patch_embed.num_patches
@@ -901,18 +891,6 @@ class HTSATEncoder(nn.Module):
             padding=(0, 1),
         )
         self.head = nn.Linear(num_classes, num_classes)
-
-        if (self.enable_fusion) and (self.fusion_type in ["daf_1d", "aff_1d", "iaff_1d"]):
-            self.mel_conv1d = nn.Sequential(
-                nn.Conv1d(64, 64, kernel_size=5, stride=3, padding=2),
-                nn.BatchNorm1d(64),
-            )
-            if self.fusion_type == "daf_1d":
-                self.fusion_model = DAF()
-            elif self.fusion_type == "aff_1d":
-                self.fusion_model = AFF(channels=64, type="1D")
-            elif self.fusion_type == "iaff_1d":
-                self.fusion_model = iAFF(channels=64, type="1D")
 
         self.apply(self._init_weights)
 
@@ -1066,43 +1044,6 @@ class HTSATEncoder(nn.Module):
             x = self.bn0(x)
             x = x.transpose(1, 3)
             longer_list_idx = torch.where(longer_list)[0]
-            if self.fusion_type in ["daf_1d", "aff_1d", "iaff_1d"]:
-                new_x = x[:, 0:1, :, :].clone().contiguous()
-                if len(longer_list_idx) > 0:
-                    # local processing
-                    fusion_dtype = self.mel_conv1d[0].weight.dtype
-                    fusion_x_local = x[longer_list_idx, 1:, :, :].clone().contiguous()
-                    FB, FC, FT, FF = fusion_x_local.size()
-                    fusion_x_local = fusion_x_local.view(FB * FC, FT, FF)
-                    fusion_x_local = torch.permute(fusion_x_local, (0, 2, 1)).contiguous()
-                    fusion_x_local = self.mel_conv1d(fusion_x_local.to(fusion_dtype))
-                    fusion_x_local = fusion_x_local.view(FB, FC, FF, fusion_x_local.size(-1))
-                    fusion_x_local = torch.permute(fusion_x_local, (0, 2, 1, 3)).contiguous().flatten(2)
-                    if fusion_x_local.size(-1) < FT:
-                        fusion_x_local = torch.cat(
-                            [
-                                fusion_x_local,
-                                torch.zeros(
-                                    (FB, FF, FT - fusion_x_local.size(-1)),
-                                    device=device,
-                                    dtype=fusion_x_local.dtype,
-                                ),
-                            ],
-                            dim=-1,
-                        )
-                    else:
-                        fusion_x_local = fusion_x_local[:, :, :FT]
-                    # 1D fusion
-                    new_x = new_x.squeeze(1).permute((0, 2, 1)).contiguous()
-                    new_x[longer_list_idx] = self.fusion_model(
-                        new_x[longer_list_idx].to(fusion_dtype), fusion_x_local
-                    ).to(new_x.dtype)
-                    x = new_x.permute((0, 2, 1)).contiguous()[:, None, :, :]
-                else:
-                    x = new_x
-
-            elif self.fusion_type in ["daf_2d", "aff_2d", "iaff_2d", "channel_map"]:
-                x = x  # no change
 
             if self.training:
                 x = self.spec_augmenter(x)
@@ -1156,7 +1097,7 @@ class HTSATEncoder(nn.Module):
         return output_dict
 
 
-def create_htsat_model(audio_cfg, enable_fusion=False, fusion_type="None"):
+def create_htsat_model(audio_cfg, enable_fusion=False, fusion_type="aff_2d"):
     try:
         assert audio_cfg.model_name in ["tiny", "base", "large"], "model name for HTS-AT is wrong!"
         if audio_cfg.model_name == "tiny":

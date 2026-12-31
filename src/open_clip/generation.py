@@ -61,6 +61,7 @@ class MultimodalGenerationWrapper(nn.Module, GenerationMixin):
     """
     main_input_name = "input_ids"
     _is_stateful = False
+    _supports_cache_class = False
 
     def __init__(
             self,
@@ -92,6 +93,11 @@ class MultimodalGenerationWrapper(nn.Module, GenerationMixin):
     @property
     def device(self) -> torch.device:
         return self._image_embs.device
+
+    @classmethod
+    def can_generate(cls) -> bool:
+        # Transformers < 4.52 checks this PreTrainedModel hook before decoding.
+        return True
 
     def get_experts_implementation(self) -> dict:
         # GenerationMixin.generate() (transformers>=5.14.0) unconditionally calls this from

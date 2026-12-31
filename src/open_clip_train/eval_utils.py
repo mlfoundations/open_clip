@@ -62,6 +62,19 @@ def run_classification_eval(
     return (top1 / n, top5 / n) if n else (0., 0.)
 
 
+def contrastive_eval_loss(logits):
+    """Symmetric validation CE with at least fp32 reduction and accumulation."""
+    labels = torch.arange(logits.shape[0], device=logits.device)
+
+    def mean_ce(scores):
+        if scores.dtype in (torch.float16, torch.bfloat16):
+            # Upcast the per-example losses before summing, without copying the full score matrix.
+            return F.cross_entropy(scores, labels, reduction="none").float().mean()
+        return F.cross_entropy(scores, labels)
+
+    return (mean_ce(logits) + mean_ce(logits.t())) / 2
+
+
 def text_valid_mask(texts, text_valid=None, pad_id=0):
     """Valid caption tokens, with explicit validity taking precedence over the padding id."""
     return text_valid.bool() if text_valid is not None else texts != pad_id

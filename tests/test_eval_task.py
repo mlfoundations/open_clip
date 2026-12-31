@@ -101,6 +101,33 @@ def _run_eval(evaluate, target, batches):
     return evaluate(target, {"val": types.SimpleNamespace(dataloader=loader)}, 1, _make_args())
 
 
+@pytest.mark.parametrize("trainer", ["task", "legacy"])
+@pytest.mark.parametrize("dtype,batch_size,repeats", [
+    (torch.float16, 512, 1),  # a single CE reduction can overflow
+    (torch.float16, 32, 12),  # finite batch means, but the running sum overflows
+    (torch.bfloat16, 2, 32),  # repeated rounding of the running sum
+])
+def test_contrastive_eval_reduces_low_precision_losses_in_fp32(trainer, dtype, batch_size, repeats):
+    import math
+
+    from open_clip_train import legacy_train, train
+
+    class OppositePairs(torch.nn.Module):
+        def forward(self, image, text):
+            return {"image_features": image, "text_features": -image, "logit_scale": torch.tensor(100.)}
+
+    # Each target scores -100 and half the candidates score +100, in both directions.
+    image = torch.tensor([[1.], [-1.]], dtype=dtype).repeat(batch_size // 2, 1)
+    batches = [{"image": image, "text": torch.ones(batch_size, 1, dtype=torch.long)}] * repeats
+    model = OppositePairs()
+    if trainer == "legacy":
+        metrics = _run_eval(legacy_train.evaluate, model, batches)
+    else:
+        metrics = _run_eval(train.evaluate, CLIPTask(model), batches)
+
+    assert metrics["clip_val_loss"] == pytest.approx(200 + math.log(batch_size // 2), rel=1e-3)
+
+
 @pytest.mark.parametrize("trainer,masked", [
     ("legacy", False),
     ("task", False),

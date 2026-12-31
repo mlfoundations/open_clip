@@ -71,6 +71,15 @@ def test_evaluation_without_size_exhausts_partial_batch(pipeline):
     assert [len(b["text"]) for b in info.dataloader] == [2, 2, 2, 1]
 
 
+@pytest.mark.parametrize("pipeline", ["image", "legacy_image"], indirect=True)
+def test_image_loader_strips_spaces_around_member_keys(pipeline):
+    args = pipeline.args[0]
+    args.image_key = "jpg; png"
+    args.text_key = "caption; txt"
+    info = pipeline(is_train=False)
+    assert [len(b["text"]) for b in info.dataloader] == [2, 2, 2, 1]
+
+
 @pytest.mark.parametrize("floor,batches,samples,per_worker", [(False, 6, 24, 2), (True, 3, 12, 1)])
 def test_epoch_rounding_accounts_for_workers_and_ranks(floor, batches, samples, per_worker):
     args = parse_args([])
@@ -79,6 +88,20 @@ def test_epoch_rounding_accounts_for_workers_and_ranks(floor, batches, samples, 
     info = data.create_wds_loader(dataset, args, True, 17, data.SharedEpoch(), floor=floor)
     assert (info.dataloader.num_batches, info.dataloader.num_samples) == (batches, samples)
     assert dataset.nsamples == per_worker
+
+
+def test_resampled_shards_without_workers_use_epoch():
+    # With --workers 0 the caller iterates the sampler in the main process.
+    epoch = data.SharedEpoch()
+    shards = data.ResampledShards2(
+        [f"{i}.tar" for i in range(16)], nshards=32, deterministic=True, epoch=epoch,
+    )
+
+    first = list(shards)
+    epoch.set_value(1)
+    assert list(shards) != first
+    epoch.set_value(0)
+    assert list(shards) == first
 
 
 def test_empty_worker_pass_raises_instead_of_looping():

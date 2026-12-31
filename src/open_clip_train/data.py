@@ -161,7 +161,9 @@ class CsvDataset(Dataset):
             output_text_mask: bool = False,
     ):
         _logger.debug(f'Loading csv data from {input_filename}.')
-        df = pd.read_csv(input_filename, sep=sep)
+        # Read both columns as plain text. The pandas defaults turn blank, "None", "null" or "N/A" captions into
+        # NaN (tokenized as "nan") and reformat numeric ones ("1984" -> "1984.0").
+        df = pd.read_csv(input_filename, sep=sep, dtype={img_key: str, caption_key: str}, keep_default_na=False)
 
         # Keep as pandas Series rather than converting to Python lists.
         # Python lists of strings cause copy-on-write memory duplication in
@@ -542,8 +544,9 @@ def pytorch_worker_seed(increment=0):
             # space out seed increments so they can't overlap across workers in different iterations
             seed += increment * max(1, worker_info.num_workers)
         return seed
-    # fallback to wds rank based seed
-    return wds.utils.pytorch_worker_seed()
+    # With --workers 0 WebDataset seeds by rank only. Put the epoch in the
+    # high bits so epoch zero is unchanged and later epochs don't reuse another rank's seed.
+    return wds.utils.pytorch_worker_seed() + (increment << 32)
 
 
 _SHARD_SHUFFLE_SIZE = 2000
@@ -930,11 +933,12 @@ def get_wds_dataset(
     image_key = getattr(args, 'image_key', DEFAULT_IMAGE_KEY) or DEFAULT_IMAGE_KEY
     text_key = getattr(args, 'text_key', 'txt') or 'txt'
     json_text_key = getattr(args, 'json_text_key', None)
+    valid_sample = FilterValidSample(text_key=text_key, json_text_key=json_text_key or None, image_key=image_key)
     if json_text_key:
         # Read the caption from a field of each sample's .json (datasets without a text member, e.g. monet).
         pipeline.extend([
-            wds.select(FilterValidSample(json_text_key=json_text_key, image_key=image_key)),
-            wds.rename(image=image_key, text="json", keep=False),
+            wds.select(valid_sample),
+            wds.rename(image=valid_sample.image_keys, text="json", keep=False),
             wds.map_dict(
                 text=JsonCaptionExtractor(json_text_key, sample_probs=getattr(args, 'json_text_key_probs', None)),
                 handler=log_and_continue,  # parses raw bytes itself
@@ -945,8 +949,8 @@ def get_wds_dataset(
         # Read the caption from a tar member (default 'txt'; --text-key allows alternatives like 'txt;caption').
         # Plain-text members only (TokenizeText utf-8 decodes the raw bytes); json captions use --json-text-key.
         pipeline.extend([
-            wds.select(FilterValidSample(text_key=text_key, image_key=image_key)),
-            wds.rename(image=image_key, text=text_key, keep=False),
+            wds.select(valid_sample),
+            wds.rename(image=valid_sample.image_keys, text=valid_sample.text_keys, keep=False),
             wds.select(FilterNonEmptyText()),
         ])
     image_max_pixels = getattr(args, 'max_image_pixels', 0) or None  # 0 -> None (no cap; high-res runs)

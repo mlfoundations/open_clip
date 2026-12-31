@@ -160,17 +160,6 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
                     "CoCa with a timm vision tower requires vision_cfg.attentional_pool "
                     "'cascade' or 'parallel' (paper pooling); the caption decoder consumes the "
                     "pooled queries, not raw patch tokens.")
-        if getattr(text_cfg, 'text_arch', None) == 'modern' and \
-                getattr(text_cfg, 'attention_mode', None) == 'bidirectional':
-            # The caption decoder consumes the tower's contextualized token embeddings; under
-            # bidirectional attention position i carries future-token information the decoder's
-            # causal mask cannot undo, so the caption loss can copy and generation would mismatch
-            # training. Fail fast rather than train a silently-broken caption objective. (Masked
-            # 'mean' pooling for the contrastive readout works fine over a causal tower.)
-            raise ValueError(
-                "CoCa does not support a bidirectional modern text tower "
-                "(text_cfg.attention_mode='bidirectional'): its token embeddings leak future "
-                "tokens into the caption decoder. Use attention_mode='causal'.")
 
         self.text = _build_text_tower(
             embed_dim=embed_dim,
@@ -179,11 +168,16 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
             cast_dtype=cast_dtype,
         )
 
-        vocab_size = (
-            text_cfg.vocab_size  # for hf models
-            if hasattr(text_cfg, "hf_model_name") and text_cfg.hf_model_name is not None
-            else text_cfg.vocab_size
-        )
+        # The decoder's causal mask cannot undo future-token leakage in the text features.
+        if text_cfg.text_arch == 'modern':
+            bidirectional = text_cfg.attention_mode == 'bidirectional'
+        elif text_cfg.hf_model_name:
+            bidirectional = not getattr(self.text.config, 'is_decoder', False)
+        else:
+            bidirectional = text_cfg.no_causal_mask
+        if bidirectional:
+            raise ValueError(
+                "CoCa requires a causal text tower. A bidirectional tower leaks future tokens into the caption decoder.")
 
         self.visual = _build_vision_tower(
             embed_dim=embed_dim,
@@ -229,7 +223,7 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
             self.attn_pool_contrastive = None
 
         self.text_decoder = _build_text_decoder_tower(
-            vocab_size,
+            self.text.vocab_size,
             multimodal_cfg=multimodal_cfg,
             quick_gelu=quick_gelu,
             cast_dtype=cast_dtype,
@@ -253,6 +247,25 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
         self.eos_id = getattr(self.text, 'eos_id', None)
 
         self.context_length = multimodal_cfg.context_length
+
+    def image_layer_groups(self):
+        """Image groups shared by locking, image LR and layer-wise decay."""
+        groups = self.visual.layer_groups()
+        if self.attn_pool is not None:
+            # Match native ViT: pre-pool norm with the last block, both poolers in the head.
+            groups[-1][1].append(self.pool_norm)
+            groups.append(("proj", [self.attn_pool, self.attn_pool_contrastive]))
+        return groups
+
+    def lock_image_tower(self, unlocked_groups: int = 0, freeze_bn_stats: bool = False):
+        if self.attn_pool is not None:
+            self.visual.lock(unlocked_groups, freeze_bn_stats, groups=self.image_layer_groups())
+        else:
+            self.visual.lock(unlocked_groups, freeze_bn_stats)
+
+    def lock_text_tower(self, unlocked_layers: int = 0, freeze_layer_norm: bool = True, pooler_in_head: bool = True):
+        # only the contrastive text tower, the caption decoder (text_decoder) stays trainable
+        self.text.lock(unlocked_layers, freeze_layer_norm, pooler_in_head)
 
     def set_grad_checkpointing(self, enable: bool = True, impl: str = 'inline'):
         self.visual.set_grad_checkpointing(enable, impl=impl)
@@ -437,7 +450,8 @@ class CoCa(MultimodalGenerationMixin, nn.Module):
     def _generation_components(self):
         return dict(
             image_embs_fn=lambda images: self._encode_image(images)[1],
-            text_encoder_fn=lambda ids: self._encode_text(ids)[1],
+            # Active prefixes are unpadded after prompt trimming. A generated 0 can be a real token.
+            text_encoder_fn=lambda ids: self._encode_text(ids, text_valid=torch.ones_like(ids, dtype=torch.bool))[1],
             text_decoder_fn=self.text_decoder,
             decoder=self.text_decoder,
         )

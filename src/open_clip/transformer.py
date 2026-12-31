@@ -77,6 +77,22 @@ class PatchDropout(nn.Module):
         return x
 
 
+def _masked_softmax(attn: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
+    """Match SDPA's zero attention for fully masked queries, including leading pads under causality."""
+    if mask is None:
+        return attn.softmax(dim=-1)
+    if mask.dtype == torch.bool:
+        attn.masked_fill_(~mask, float("-inf"))
+        empty = ~mask.any(dim=-1, keepdim=True)
+    else:
+        mask = mask.to(dtype=attn.dtype)
+        attn = attn + mask
+        empty = mask.isneginf().all(dim=-1, keepdim=True)
+    # Avoid NaNs in backward as well: softmax must never see a row of all -inf.
+    attn.masked_fill_(empty, 0.)
+    return attn.softmax(dim=-1).masked_fill(empty, 0.)
+
+
 class Attention(nn.Module):
     def __init__(
             self,
@@ -227,12 +243,7 @@ class Attention(nn.Module):
             attn = F.normalize(q, dim=-1) @ F.normalize(k, dim=-1).transpose(-1, -2)
             logit_scale = torch.clamp(self.logit_scale, max=self.logit_scale_max).exp().to(attn.dtype)
             attn = attn * logit_scale
-            if attn_mask is not None:
-                if attn_mask.dtype == torch.bool:
-                    attn.masked_fill_(~attn_mask, float("-inf"))
-                else:
-                    attn = attn + attn_mask.to(dtype=attn.dtype)
-            attn = attn.softmax(dim=-1)
+            attn = _masked_softmax(attn, attn_mask)
             attn = self.attn_drop(attn)
             x = attn @ v
         else:
@@ -248,12 +259,7 @@ class Attention(nn.Module):
             else:
                 q = q * self.scale
                 attn = q @ k.transpose(-1, -2)
-                if attn_mask is not None:
-                    if attn_mask.dtype == torch.bool:
-                        attn.masked_fill_(~attn_mask, float("-inf"))
-                    else:
-                        attn = attn + attn_mask.to(dtype=attn.dtype)
-                attn = attn.softmax(dim=-1)
+                attn = _masked_softmax(attn, attn_mask)
                 attn = self.attn_drop(attn)
                 x = attn @ v
 
@@ -941,10 +947,18 @@ def text_global_pool(
         assert text is not None
         pooled = x[torch.arange(x.shape[0], device=x.device), text.argmax(dim=-1)]
     elif pool_type == 'eos':
-        # take features from tokenizer specific eos
         assert text is not None
         assert eos_token_id is not None
-        idx = (text == eos_token_id).int().argmax(dim=-1)
+        eos = text == eos_token_id
+        if valid is not None:
+            valid = valid.bool()
+            eos = eos & valid
+        idx = eos.int().argmax(dim=-1)
+        if valid is not None:
+            # If EOS was truncated, pool the last valid token (index zero for an empty row).
+            positions = torch.arange(text.shape[1], device=text.device)
+            last_valid = torch.where(valid, positions, 0).amax(dim=-1)
+            idx = torch.where(eos.any(dim=-1), idx, last_valid)
         pooled = x[torch.arange(x.shape[0], device=x.device), idx]
     else:
         pooled = x
@@ -1324,12 +1338,7 @@ class ModernTextPool(nn.Module):
             weights = valid.to(x.dtype)
             return (x * weights.unsqueeze(-1)).sum(dim=1) / weights.sum(dim=1, keepdim=True).clamp(min=1)
         if self.pool_type == "eos":
-            # Pool at the first valid eos_id occurrence; rows without one (eos lost to truncation) fall back to
-            # the last valid (non-pad) token, which is where the eos would sit under the right-padded contract.
-            eos = (text == eos_id) & valid
-            last_valid = valid.long().sum(dim=1).sub(1).clamp(min=0)
-            idx = torch.where(eos.any(dim=1), eos.int().argmax(dim=1), last_valid)
-            return x[torch.arange(x.shape[0], device=x.device), idx]
+            return text_global_pool(x, text, pool_type='eos', eos_token_id=eos_id, valid=valid)
 
         b, l, c = x.shape
         # Cast the learned query latent at use so mixed-precision / partial-cast calls match x.dtype.
@@ -1851,7 +1860,7 @@ class TextTransformer(nn.Module):
                 "already unreachable under the causal mask); it only applies with no_causal_mask=True.",
                 UserWarning,
             )
-        self.correct_cls_mask = correct_cls_mask  # use the correct cls mask for CoCa (original is wrong)
+        self.correct_cls_mask = correct_cls_mask
 
         self.token_embedding = nn.Embedding(vocab_size, width)
         if embed_cls:
@@ -1965,9 +1974,12 @@ class TextTransformer(nn.Module):
             valid = text != self.pad_id  # [B, L] (True = keep), pad-value fallback
 
         if self.cls_emb is not None:
-            cls_valid = valid.new_ones(valid.size(0), 1) # [B, 1]
-            # cls mask pos at end if correct or front for incorrect legacy mode in existing CoCa weights
-            valid = torch.cat([valid, cls_valid] if self.correct_cls_mask else [cls_valid, valid], 1)
+            # Legacy CoCa appended CLS but prepended its mask entry, exposing the first pad
+            # and masking CLS on right-padded inputs. We fix the alignment but intentionally
+            # keep CLS masked as a key for legacy models. Attending only to valid text slightly
+            # improved ImageNet zero-shot top-1 on all four released checkpoints (#1352).
+            # CoCa2 allows CLS to attend to itself.
+            valid = F.pad(valid, (0, 1), value=self.correct_cls_mask)
 
         # broadcast over query dimension
         key_mask = valid.unsqueeze(1).expand(-1, seq_len, -1)  # [B, Q, K]
@@ -1982,10 +1994,15 @@ class TextTransformer(nn.Module):
 
         x = self.token_embedding(text).to(cast_dtype)
 
-        # Optional class token (always appended ala CoCa)
+        pos = self.positional_embedding
         if self.cls_emb is not None:
-            x = torch.cat([x, _expand_token(self.cls_emb, x.size(0)).to(x.dtype)], 1)
+            # CoCa reserves the last position for CLS even when the text is shorter than the context.
+            cls = self.cls_emb.to(x.dtype) + pos[-1].to(cast_dtype)
+            x = x + pos[:-1].narrow(0, 0, seq_len).to(cast_dtype)
+            x = torch.cat([x, _expand_token(cls, B)], dim=1)
             seq_len += 1
+        else:
+            x = x + pos[:seq_len].to(cast_dtype)
 
         attn_mask = self.attn_mask  # Base causal mask (if any)
         if attn_mask is not None:
@@ -1999,7 +2016,6 @@ class TextTransformer(nn.Module):
             else:
                 attn_mask = add_mask
 
-        x = x + self.positional_embedding[:seq_len].to(cast_dtype)
         return x, attn_mask
 
     def forward_intermediates(
@@ -2062,7 +2078,8 @@ class TextTransformer(nn.Module):
             pooled = self.ln_final(pooled)  # final LN applied after pooling in this case
         else:
             x = self.ln_final(x)
-            pooled = text_global_pool(x, text, pool_type=self.pool_type, eos_token_id=getattr(self, "eos_id", None))
+            pooled = text_global_pool(
+                x, text, pool_type=self.pool_type, eos_token_id=getattr(self, "eos_id", None), valid=attention_mask)
 
         if self.text_projection is not None:
             if isinstance(self.text_projection, nn.Linear):
@@ -2102,7 +2119,8 @@ class TextTransformer(nn.Module):
             tokens = x[:, :-1]
         else:
             x = self.ln_final(x)
-            pooled = text_global_pool(x, text, pool_type=self.pool_type, eos_token_id=getattr(self, "eos_id", None))
+            pooled = text_global_pool(
+                x, text, pool_type=self.pool_type, eos_token_id=getattr(self, "eos_id", None), valid=attention_mask)
             tokens = x
 
         if self.text_projection is not None:

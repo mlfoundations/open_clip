@@ -1,4 +1,5 @@
 import pytest
+import safetensors.torch
 import torch
 
 import open_clip
@@ -131,3 +132,10 @@ def test_load_checkpoint_resizes_modified_resnet_attnpool(tmp_path, target_size)
     assert pos_embed.shape == ((h // 32) * (w // 32) + 1, old_pos_embed.shape[1])
     assert torch.equal(pos_embed[0], old_pos_embed[0])
     assert model.encode_image(torch.randn(1, 3, h, w)).shape == (1, 16)
+
+
+def test_load_state_dict_safetensors_torch_device(tmp_path):
+    ckpt = tmp_path / 'weights.safetensors'
+    expected = {'weight': torch.arange(3)}
+    safetensors.torch.save_file(expected, ckpt)
+    torch.testing.assert_close(load_state_dict(ckpt, device=torch.device('cpu')), expected)
