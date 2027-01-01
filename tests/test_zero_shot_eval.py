@@ -190,6 +190,36 @@ def test_accuracy_returns_python_floats():
     assert top2 == 2.0
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_accuracy_only_counts_finite_scores(dtype):
+    output = torch.tensor([
+        [torch.nan, 0.9, 0.1],  # valid winner behind a broken class
+        [torch.nan, 0.9, 0.1],  # broken target, even when k covers every class
+        [torch.inf, 0.9, -torch.inf],
+        [0.1, -torch.inf, 0.9],
+        [torch.nan, torch.nan, torch.nan],
+        [0.9, 0.1, 0.5],
+    ], dtype=dtype)
+    target = torch.tensor([1, 0, 1, 1, 2, 2])
+
+    assert accuracy(output, target, topk=(1, 2, 3)) == [2., 3., 3.]
+
+
+def test_run_zero_shot_classifier_keeps_invalid_examples_in_denominator():
+    class _Model:
+        def __call__(self, image):
+            return {"image_features": image}
+
+    args = SimpleNamespace(device="cpu", precision="fp32", batch_size=2, rank=0, fsdp=False)
+    images = torch.tensor([[1., 0.], [torch.nan, torch.nan]])
+    target = torch.tensor([0, 1])
+    classifier = torch.eye(2)
+
+    result = zero_shot_module.run_zero_shot_classifier(_Model(), classifier, [(images, target)], args)
+
+    assert result == (0.5, 0.5)
+
+
 def test_run_zero_shot_classifier_accepts_naflex_image_dict():
     class _Model:
         def __call__(self, image):

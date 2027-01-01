@@ -13,9 +13,11 @@ from open_clip_train.precision import get_autocast
 
 
 def accuracy(output, target, topk=(1,)):
-    pred = output.topk(max(topk), 1, True, True)[1].t()
-    correct = pred.eq(target.view(1, -1).expand_as(pred))
-    return [correct[:k].reshape(-1).float().sum().item() for k in topk]
+    # Rank invalid cosine scores last and exclude them even if k spans every class.
+    scores = output.nan_to_num(nan=-torch.inf, posinf=-torch.inf, neginf=-torch.inf)
+    values, pred = scores.topk(max(topk), dim=1)
+    correct = pred.eq(target.view(-1, 1)) & values.ne(-torch.inf)
+    return [correct[:, :k].sum(dtype=torch.float32).item() for k in topk]
 
 
 def iter_eval_batches(dataloader, device, rank=0, use_fsdp_eval=False, unit_scale=None):
